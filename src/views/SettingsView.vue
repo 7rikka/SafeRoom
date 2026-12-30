@@ -23,7 +23,6 @@ import {
 import { type NetRange, useNetStats } from "@/composables/useNetStats";
 import { usePrefs } from "@/composables/usePrefs";
 import { ask } from "@/composables/useConfirm";
-import { SKINS, useSkin } from "@/composables/useSkin";
 import { THEMES, useTheme } from "@/composables/useTheme";
 import { useToast } from "@/composables/useToast";
 import { useUpdate } from "@/composables/useUpdate";
@@ -236,7 +235,6 @@ const TAG_SOURCES = [
 ];
 
 const { theme, setTheme } = useTheme();
-const { skin, setSkin } = useSkin();
 const { accent, custom, setAccent, setCustomPair, resetCustomPair } = useAccent();
 const { motion } = useMotion();
 
@@ -799,9 +797,7 @@ async function onToggleLock(value: boolean) {
 }
 const themes = THEMES;
 const currentTheme = computed(() => themes.find((t) => t.key === theme.value) ?? themes[0]);
-const skins = SKINS;
 const accents = ACCENTS;
-const currentSkin = computed(() => skins.find((s) => s.key === skin.value) ?? skins[0]);
 
 /** 调色板改了哪一端，就用当前值补齐另一端——读完再写，不会互相覆盖 */
 function applyCustomA(a: string) {
@@ -2196,7 +2192,7 @@ async function onSyncToSteam() {
               <Icon name="palette" :size="16" />
               <h2>外观</h2>
             </div>
-            <span class="chip">{{ currentSkin.label }} · {{ currentTheme.label }}</span>
+            <span class="chip">{{ currentTheme.label }}</span>
           </div>
 
           <!-- 明暗：同一套皮肤下的浅色 / 深色两版 -->
@@ -2233,49 +2229,8 @@ async function onSyncToSteam() {
             <p class="note">切换立即生效，并会在下次启动时保留。默认使用浅色。</p>
           </div>
 
-          <!-- 皮肤：表面质感，和明暗互不影响 -->
+          <!-- 配色 -->
           <div class="field">
-            <label class="label">皮肤</label>
-            <div class="skins">
-              <button
-                v-for="item in skins"
-                :key="item.key"
-                class="skin-card"
-                :class="[`preview-${item.key}`, { active: skin === item.key }]"
-                :aria-pressed="skin === item.key"
-                @click="setSkin(item.key)"
-              >
-                <span class="skin-preview" aria-hidden="true">
-                  <span class="sp-side">
-                    <i class="dot" />
-                    <i />
-                    <i />
-                  </span>
-                  <span class="sp-main">
-                    <span class="sp-title" />
-                    <span class="sp-cards"><i /><i /><i /></span>
-                  </span>
-                </span>
-                <span class="skin-meta">
-                  <Icon :name="item.key === 'wuli' ? 'layers' : 'box'" :size="13" />
-                  <strong>{{ item.label }}</strong>
-                  <em>{{ item.hint }}</em>
-                  <Icon v-if="skin === item.key" name="check" :size="14" class="skin-check" />
-                </span>
-              </button>
-            </div>
-            <p class="note">{{ currentSkin.desc }}只换表面，布局和功能不动。</p>
-          </div>
-
-          <!-- 配色只属于雾璃：留白是固定砖红的素面皮肤，没有可调的东西 -->
-          <Transition
-            name="expand"
-            @enter="onExpandEnter"
-            @after-enter="onExpandAfter"
-            @leave="onExpandLeave"
-            @after-leave="onExpandAfter"
-          >
-          <div v-if="skin === 'wuli'" class="field">
             <label class="label">配色</label>
             <div class="accents">
               <button
@@ -2289,7 +2244,7 @@ async function onSyncToSteam() {
               >
                 <span
                   class="accent-dot"
-                  :class="{ custom: a.key === 'custom' }"
+                  :class="{ custom: a.key === 'custom', liubai: a.key === 'liubai' }"
                   aria-hidden="true"
                   :style="
                     a.key === 'custom'
@@ -2328,7 +2283,6 @@ async function onSyncToSteam() {
               只换主色和背景光斑，玻璃质感、圆角、阴影都不动；切到深色会自动换成更亮的一档。
             </p>
           </div>
-          </Transition>
 
           <div class="field">
             <label class="label">字号</label>
@@ -4398,11 +4352,11 @@ async function onSyncToSteam() {
   border-color: var(--danger-line);
 }
 
-/* ---------- 外观：皮肤选择 ---------- */
+/* ---------- 外观：明暗选择 ---------- */
 
 /*
- * 两张皮肤卡永远并排一行。设置页切成两列后卡片内宽只剩 300 出头，
- * 按 flex-basis 210px + wrap 排会直接换行、上下各一张，明暗/皮肤这两组
+ * 两张明暗卡永远并排一行。设置页切成两列后卡片内宽只剩 300 出头，
+ * 按 flex-basis 210px + wrap 排会直接换行、上下各一张，浅色/深色这组
  * 左右对比就看不出「一选一」的关系了。
  * 改成 nowrap + 等分，窄到极限时由下面 .skin-meta 的省略号兜住文字。
  */
@@ -4539,73 +4493,6 @@ async function onSyncToSteam() {
 .preview-dark .sp-cards i {
   background: #171b22;
   box-shadow: inset 0 0 0 1px #262d36;
-}
-
-/* ---------- 皮肤缩略图：留白（实色）/ 雾璃（玻璃） ---------- */
-/* 同样固定展示该皮肤自己的样子，不跟当前这套走 */
-
-.preview-liubai .skin-preview {
-  background: #eef1f5;
-}
-
-.preview-liubai .sp-side {
-  background: #ffffff;
-  border-right: 1px solid #e4e7ec;
-}
-
-.preview-liubai .sp-side i {
-  background: #dfe3ea;
-}
-
-.preview-liubai .sp-side i.dot {
-  background: #c62f24;
-  width: 62%;
-}
-
-.preview-liubai .sp-title {
-  background: #c8ced8;
-}
-
-.preview-liubai .sp-cards i {
-  background: #ffffff;
-  box-shadow: inset 0 0 0 1px #e5e8ee;
-}
-
-/* 雾璃：两团光斑 + 浮起的侧栏 + 带白边的卡片，一眼看得出是「玻璃」 */
-.preview-wuli .skin-preview {
-  background:
-    radial-gradient(70% 92% at 16% 0%, rgba(124, 58, 237, 0.22), transparent 70%),
-    radial-gradient(72% 92% at 94% 100%, rgba(236, 72, 153, 0.2), transparent 70%),
-    #f6f4fb;
-}
-
-.preview-wuli .sp-side {
-  margin: 5px 0 5px 5px;
-  border: 1px solid rgba(255, 255, 255, 0.9);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.7);
-  box-shadow: 0 1px 5px rgba(80, 50, 140, 0.14);
-}
-
-.preview-wuli .sp-side i {
-  background: rgba(124, 58, 237, 0.16);
-}
-
-.preview-wuli .sp-side i.dot {
-  background: linear-gradient(135deg, #7c3aed, #ec4899);
-  width: 62%;
-}
-
-.preview-wuli .sp-title {
-  background: rgba(124, 58, 237, 0.22);
-}
-
-.preview-wuli .sp-cards i {
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.82);
-  box-shadow:
-    0 2px 6px rgba(80, 50, 140, 0.12),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.95);
 }
 
 .skin-meta {
@@ -5342,7 +5229,7 @@ code.mono {
 }
 
 /* ---------- 字号 / 显示方式 / 下载并发 ---------- */
-/* ---------- 外观：配色（只属于雾璃） ---------- */
+/* ---------- 外观：配色 ---------- */
 
 .accents {
   display: flex;
@@ -5389,6 +5276,11 @@ code.mono {
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.55);
   box-shadow: 0 1px 3px rgba(24, 20, 34, 0.18);
+}
+
+/* 留白色点：纯白在浅色面板上容易糊没，用皮肤自适应的描边勾一圈 */
+.accent-dot.liubai {
+  border-color: var(--border-strong);
 }
 
 /* 自定义那格：一圈彩虹，暗示「这个可以自己调」 */

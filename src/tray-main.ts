@@ -1,7 +1,7 @@
 import { createApp } from "vue";
 import TrayMenu from "./TrayMenu.vue";
 import "./styles/global.css";
-import "./styles/skin-liubai.css";
+import "./styles/skin-base.css";
 import "./styles/skin-wuli.css";
 
 /**

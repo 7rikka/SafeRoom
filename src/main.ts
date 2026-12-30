@@ -6,13 +6,12 @@ import { useToast } from "./composables/useToast";
 import { initAccent } from "./composables/useAccent";
 import { initMotion } from "./composables/useMotion";
 import { initPrefs } from "./composables/usePrefs";
-import { initSkin } from "./composables/useSkin";
 import { initTheme } from "./composables/useTheme";
 import "./styles/global.css";
 // 切页动画：五套效果 + 用户可调的时长/曲线。放全局是因为设置页的预览要复用同一套规则
 import "./styles/page-motion.css";
-// 皮肤：结构在 global.css，颜色和质感按皮肤分文件，顺序决定谁覆盖谁（留白铺底，雾璃在上）
-import "./styles/skin-liubai.css";
+// 外观：结构在 global.css，基础令牌（:root）铺底，玻璃质感按 data-skin="wuli" 覆盖在上面
+import "./styles/skin-base.css";
 import "./styles/skin-wuli.css";
 
 /**
@@ -61,8 +60,7 @@ function blockF5Refresh(): void {
   );
 }
 
-// 先把持久化的皮肤 / 明暗 / 配色 / 字号 / 动效开关写进 <html>，再挂载，避免首帧跳变
-initSkin();
+// 先把持久化的明暗 / 配色 / 字号 / 动效开关写进 <html>，再挂载，避免首帧跳变
 initTheme();
 initAccent();
 initPrefs();

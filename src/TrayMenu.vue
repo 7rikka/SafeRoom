@@ -3,7 +3,6 @@ import { onMounted, onUnmounted, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import type { IconName } from "@/components/icon-paths";
 import { initAccent } from "@/composables/useAccent";
-import { initSkin } from "@/composables/useSkin";
 import { initTheme } from "@/composables/useTheme";
 
 /**
@@ -51,13 +50,12 @@ function run(action: Action) {
   void call("tray_menu_action", { action });
 }
 
-/** 重新套用主界面的皮肤 / 明暗 / 配色，并把入场动画重播一遍 */
+/** 重新套用主界面的明暗 / 配色，并把入场动画重播一遍 */
 function refresh() {
   // 每次打开都重新解锁：窗口只是藏起来、页面没有重建，
   // 上次点完留下的 busy 会把这一次的所有点击都吃掉
   busy.value = false;
   initTheme();
-  initSkin();
   initAccent();
   const el = menu.value;
   if (!el) return;

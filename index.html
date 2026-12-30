@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light" data-skin="liubai">
+<html lang="zh-CN" data-theme="light" data-skin="wuli">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -9,7 +9,6 @@
       // 首屏前套用已保存的皮肤 / 明暗 / 配色 / 字号，避免闪一下、跳一下
       (function () {
         var theme = "light";
-        var skin = "liubai";
         var accent = "violet";
         var zoom = { sm: "0.9", md: "1", lg: "1.12", xl: "1.25" };
         try {
@@ -18,13 +17,6 @@
         } catch (e) {
           /* 存储不可用时用默认值 */
         }
-        // 皮肤只认这两套，别的值（旧版本写坏的、手改的）一律退回留白
-        try {
-          var sk = localStorage.getItem("l4d2.skin");
-          if (sk === "liubai" || sk === "wuli") skin = sk;
-        } catch (e) {
-          /* 同上 */
-        }
         var font = "md";
         try {
           var f = localStorage.getItem("l4d2.fontScale");
@@ -32,11 +24,11 @@
         } catch (e) {
           /* 同上 */
         }
-        // 配色：只对雾璃有效，留白不读它
+        // 配色：对全部窗口生效
         try {
           var a = localStorage.getItem("l4d2.accent");
           if (
-            ["violet", "ocean", "mint", "amber", "rose", "graphite", "custom"].indexOf(a) >= 0
+            ["violet", "ocean", "mint", "amber", "rose", "graphite", "liubai", "custom"].indexOf(a) >= 0
           ) {
             accent = a;
           }
@@ -44,7 +36,6 @@
           /* 同上 */
         }
         document.documentElement.dataset.theme = theme;
-        document.documentElement.dataset.skin = skin;
         document.documentElement.dataset.accent = accent;
         document.documentElement.dataset.font = font;
         document.documentElement.style.colorScheme = theme;
@@ -53,7 +44,7 @@
         // 自定义配色：两个端点要赶在首帧之前写进去，否则会先闪一下默认紫。
         // 作用域跟 useAccent 注入的那段一致——内联变量权重最高，会连留白的
         // 砖红一起改掉，所以不能用 el.style.setProperty。
-        if (skin === "wuli" && accent === "custom") {
+        if (accent === "custom") {
           try {
             var pair = JSON.parse(localStorage.getItem("l4d2.accentCustom") || "null");
             var isHex = function (v) {

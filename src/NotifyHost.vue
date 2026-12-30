@@ -58,8 +58,8 @@ function show(next: Notice) {
 }
 
 /**
- * 提醒窗口是独立页面，启动时套过一次主题；主界面后来切了深色/浅色、换了皮肤，
- * 这里每次弹之前再对齐一次，免得半夜弹出一张白卡片、或者雾璃下弹出一张实色卡。
+ * 提醒窗口是独立页面，启动时套过一次主题；主界面后来切了深色/浅色或配色，
+ * 这里每次弹之前再对齐一次，免得半夜弹出一张白卡片。
  */
 function syncTheme() {
   try {
@@ -67,10 +67,6 @@ function syncTheme() {
     if (saved === "dark" || saved === "light") {
       document.documentElement.dataset.theme = saved;
       document.documentElement.style.colorScheme = saved;
-    }
-    const skin = localStorage.getItem("l4d2.skin");
-    if (skin === "liubai" || skin === "wuli") {
-      document.documentElement.dataset.skin = skin;
     }
     const accent = localStorage.getItem("l4d2.accent");
     if (accent) document.documentElement.dataset.accent = accent;
@@ -83,8 +79,8 @@ function syncTheme() {
 /**
  * 自定义配色的两个端点在 localStorage 里，靠一段动态样式落到
  * `[data-skin="wuli"][data-accent="custom"]` 上（和主界面、托盘菜单同一套写法）。
- * 注意不能把这两个值写成内联变量：内联权重比任何选择器都高，切回留白皮肤
- * 时会把留白的固定色也一起改掉。
+ * 注意不能把这两个值写成内联变量：内联权重比任何选择器都高，会连基础令牌
+ * 一起改掉。
  */
 function syncCustomAccent() {
   try {

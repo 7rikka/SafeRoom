@@ -1,22 +1,23 @@
 import { readonly, ref } from "vue";
 
 /**
- * 配色（强调色）——只对「雾璃」这套皮肤有效。
+ * 配色（强调色）。
  *
- * 雾璃的颜色原本全写死在 `styles/skin-wuli.css` 的紫粉色值里。这里把「主色」
- * 收成四个源变量（--accent / --accent-2 / --accent-bright / --accent-deep），
- * 其余（柔和底、描边、渐变、阴影、背景光斑、滚动条、封面占位…）全部用
- * `color-mix()` 从这四个派生，所以换配色只需要换一个 data-accent。
+ * 雾璃是唯一外观，颜色原本全写死在 `styles/skin-wuli.css` 的紫粉色值里。
+ * 这里把「主色」收成四个源变量（--accent / --accent-2 / --accent-bright /
+ * --accent-deep），其余（柔和底、描边、渐变、阴影、背景光斑、滚动条、
+ * 封面占位…）全部用 `color-mix()` 从这四个派生，所以换配色只需要换一个
+ * data-accent。「留白」也只是其中一套配色（中性灰底 + 砖红强调，
+ * 在 skin-wuli.css 里额外钉死了中性令牌）。
  *
  * 自定义那一套只有两个值是真由用户选的（--accent / --accent-2），
  * 亮/暗两档由 CSS 里的 color-mix 比例算出来；这两个值通过一段动态样式
  * 注入到 `[data-skin="wuli"][data-accent="custom"]` 上，而不是写内联到
- * `<html>`——内联变量的权重比任何选择器都高，切回「留白」时会把它的砖红
- * 也一起改掉，而留白是不该支持调色的。
+ * `<html>`——内联变量的权重比任何选择器都高，会把基础令牌一起改掉。
  *
- * 和主题一样在首屏前生效：`index.html` 里有一段内联脚本先套用。
+ * 和明暗一样在首屏前生效：`index.html` 里有一段内联脚本先套用。
  */
-export type AccentName = "violet" | "ocean" | "mint" | "amber" | "rose" | "graphite" | "custom";
+export type AccentName = "violet" | "ocean" | "mint" | "amber" | "rose" | "graphite" | "liubai" | "custom";
 
 export const ACCENT_STORAGE_KEY = "l4d2.accent";
 export const CUSTOM_STORAGE_KEY = "l4d2.accentCustom";
@@ -30,6 +31,7 @@ export const ACCENTS: {
   from: string;
   to: string;
 }[] = [
+  { key: "liubai", label: "留白", hint: "素白 · 砖红点缀", from: "#ffffff", to: "#ffffff" },
   { key: "violet", label: "紫粉", hint: "默认，玻璃紫", from: "#7c3aed", to: "#ec4899" },
   { key: "ocean", label: "海蓝", hint: "冷色，安静", from: "#2563eb", to: "#06b6d4" },
   { key: "mint", label: "薄荷", hint: "青绿，清爽", from: "#0f766e", to: "#10b981" },
@@ -87,8 +89,8 @@ const custom = ref<AccentPair>(readStoredCustom());
  * 自定义色写进一段动态样式，而不是内联变量：
  *
  *   内联 `style="--accent: #xxx"` 挂在 `<html>` 上，权重高于任何选择器，
- *   切到留白时会把它的砖红一起改掉。用 `[data-skin="wuli"][data-accent="custom"]`
- *   当作用域，只有雾璃 + 自定义同时成立才生效。
+ *   会把基础令牌里的主色一起改掉。用 `[data-skin="wuli"][data-accent="custom"]`
+ *   当作用域，只改雾璃下这一套。
  */
 const CUSTOM_STYLE_ID = "sr-accent-custom";
 
