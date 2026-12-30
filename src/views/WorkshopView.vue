@@ -1838,7 +1838,7 @@ function openInSteam(id: string) {
 .view {
   height: 100%;
   overflow-y: auto;
-  padding: 22px 26px 30px;
+  padding: 22px 26px 26px;
   /* 外层不预留滚动条槽：工坊页的滚动都在容器里（浏览 .results / 合集 .col-list /
      简介 .bb），全局 `.view` 的 `scrollbar-gutter: stable` 会在右侧白占 10px，
      左右 padding 明明都是 26，看起来右边却宽一截。auto 只在解析结果超过一屏时
