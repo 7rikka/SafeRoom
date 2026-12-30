@@ -572,6 +572,7 @@ pub fn run_with(initial: Option<String>) {
         })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap,
+            commands::clipboard_read_text,
             commands::settings_get,
             commands::settings_set_ui,
             commands::launch_options_set,

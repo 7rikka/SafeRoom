@@ -53,6 +53,9 @@ export type IconName =
   | "star"
   | "file"
   | "copy"
+  /* ---- 输入框右键菜单：全选 / 粘贴（复制复用 copy） ---- */
+  | "selectAll"
+  | "paste"
   /* ---- 功能正主：以前都是借别的图标（冲突检测借 alert、校验借 shield、
      喷漆借 palette、工坊借 store），下面这些是各自专用的，画法见 icon-lab.html ---- */
   | "conflict"
@@ -147,6 +150,12 @@ export const ICON_PATHS: Record<IconName, string> = {
   star: '<path d="M12 3.8l2.5 5.1 5.6.8-4 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4-4 5.6-.8z"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 5.5A2.5 2.5 0 0 0 12.5 3h-6A2.5 2.5 0 0 0 4 5.5v6A2.5 2.5 0 0 0 6.5 14"/>',
+  // 虚线框里一个勾：全选（选中的是一个范围，不是单个对象）
+  selectAll:
+    '<rect x="3.6" y="3.6" width="16.8" height="16.8" rx="2.6" stroke-dasharray="3.4 3.2"/><path d="M8.2 12.2l2.6 2.6 5-5.2"/>',
+  // 写字板夹 + 两行字：粘贴（和 copy 的两张叠纸区分开）
+  paste:
+    '<path d="M9 4.6H7.4a2 2 0 0 0-2 2v11.8a2 2 0 0 0 2 2h9.2a2 2 0 0 0 2-2V6.6a2 2 0 0 0-2-2H15"/><rect x="9" y="2.8" width="6" height="3.4" rx="1.2"/><path d="M8.6 11.6h6.8M8.6 15.2h4.6"/>',
   shield:
     '<path d="M12 3 4.8 6v6.2c0 4.2 3 7.4 7.2 8.8 4.2-1.4 7.2-4.6 7.2-8.8V6z"/><path d="M8.8 12.2l2.2 2.2 4.2-4.4"/>',
   // 禁止标志：手动拉黑的专用图标，和「按规则屏蔽」的盾牌区分开

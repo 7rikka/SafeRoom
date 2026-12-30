@@ -573,6 +573,32 @@ export async function pickFile(
   return null;
 }
 
+/**
+ * 读系统剪贴板里的纯文本（输入框右键菜单「粘贴」用）。
+ *
+ * 桌面端走 Rust 的 `clipboard_read_text`：WebView2 里 `navigator.clipboard.readText()`
+ * 要过权限询问，Tauri 没接这个询问，Promise 永远不 settle；`execCommand("paste")`
+ * 也被 WebView2 禁掉（直接返回 false）。只有浏览器预览模式才回退到 navigator，
+ * 600ms 没响应就当没有文本。
+ */
+export async function readClipboardText(): Promise<string> {
+  if (!IS_TAURI) {
+    if (!navigator.clipboard?.readText) return "";
+    const timeout = new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 600));
+    const first = await Promise.race([
+      navigator.clipboard.readText().catch(() => ""),
+      timeout,
+    ]);
+    return first === "timeout" ? "" : first;
+  }
+  try {
+    return await invoke<string>("clipboard_read_text");
+  } catch (err) {
+    reportError(`读取剪贴板失败：${toMessage(err)}`);
+    return "";
+  }
+}
+
 /** 订阅下载队列变化；返回取消订阅函数 */
 export async function onDownloadUpdate(
   handler: (task: DownloadTask) => void,

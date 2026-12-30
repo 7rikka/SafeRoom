@@ -17,13 +17,15 @@ import "./styles/skin-wuli.css";
 /**
  * 屏蔽 WebView 自带的右键菜单。
  *
- * 桌面应用里右击空白处弹出「重新加载 / 另存为 / 检查」那一套是浏览器的东西，
+ * 桌面应用里右击弹出「重新加载 / 另存为 / 检查」那一套是浏览器的东西，
  * 一看就知道这是个网页；应用自己的右键菜单是 Vue 组件画的（`ContextMenu.vue`），
  * 和这条原生菜单毫无关系——这里只 `preventDefault()` 掉默认行为，组件的
  * `@contextmenu` 照常触发，两个菜单不会打架。
  *
- * 输入框（搜索框、工坊链接、重命名）放行：剪切 / 复制 / 粘贴在那里只有系统菜单
- * 一条路，全封掉等于把粘贴也一起废了。
+ * 输入框也不例外：搜索框、重命名、链接之类的「全选 / 复制 / 粘贴」由
+ * `components/InputContextMenu.vue` 接管（同一个自定义菜单组件），它同样在
+ * 捕获阶段 `preventDefault()`，这里放不放行都看不到原生菜单；统一吃掉，
+ * 免得复选框、滑块这些不归它管的控件还漏出系统菜单。
  *
  * 挂捕获阶段：有些节点会在冒泡阶段 `stopPropagation`，挂在冒泡上会漏。
  */
@@ -31,11 +33,6 @@ function blockNativeContextMenu(): void {
   document.addEventListener(
     "contextmenu",
     (event) => {
-      const target = event.target;
-      const editable =
-        target instanceof Element &&
-        target.closest("input, textarea, [contenteditable=''], [contenteditable='true']");
-      if (editable) return;
       event.preventDefault();
     },
     { capture: true },

@@ -19,6 +19,14 @@ const props = defineProps<{
   items: ContextMenuItem[];
   /** 子菜单为空时的占位标题 */
   emptyHint?: string;
+  /**
+   * 禁用项也照样画出来（置灰不可点）。
+   *
+   * 默认 false：库页 / 工具箱的菜单只列「此刻能做」的动作，禁用的直接不显示。
+   * 输入框右键菜单要固定三格「全选 / 复制 / 粘贴」，当前用不了的置灰而不是消失，
+   * 由调用方传 true。
+   */
+  keepDisabled?: boolean;
 }>();
 
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -33,7 +41,11 @@ const pos = ref({ left: props.x / uiZoom(), top: props.y / uiZoom() });
 const openSub = ref<{ key: string; left: number; top: number } | null>(null);
 const subEl = ref<HTMLElement | null>(null);
 
-const visible = computed(() => props.items.filter((i) => i.divider || !i.disabled || i.children?.length));
+const visible = computed(() =>
+  props.items.filter(
+    (i) => props.keepDisabled || i.divider || !i.disabled || i.children?.length,
+  ),
+);
 
 function clamp() {
   const el = rootEl.value;

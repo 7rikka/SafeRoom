@@ -37,6 +37,10 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2.13", features = ["tray-icon", "protocol-asset"] }
 tauri-plugin-dialog = "2.9"
+# 输入框右键菜单的「粘贴」：WebView2 里 navigator.clipboard.readText() 要权限询问、
+# Promise 永远不返回，execCommand("paste") 也被禁；读系统剪贴板走 arboard。
+# 只要纯文本，关掉默认的图片特性省掉多余依赖。
+arboard = { version = "3.7", default-features = false }
 # 列表缩略图：把封面压成 480×270 再进缓存。
 # 前端拿原图解码的话，1024×1024 一张就是 4 MB 位图，一屏十几张就吃掉几十 MB
 # GPU 纹理；在 Rust 里压一次，前端解码成本降到 1/16。

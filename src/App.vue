@@ -4,6 +4,7 @@ import ApplyListDialog from "@/components/ApplyListDialog.vue";
 import ConflictDrawer from "@/components/ConflictDrawer.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import DropImport from "@/components/DropImport.vue";
+import InputContextMenu from "@/components/InputContextMenu.vue";
 import PromptDialog from "@/components/PromptDialog.vue";
 import CreateLibraryDialog from "@/components/CreateLibraryDialog.vue";
 import RequestModeDialog from "@/components/RequestModeDialog.vue";
@@ -535,6 +536,8 @@ function openVpkFromDetail(path: string) {
       <!-- 单条校验的阶段性进度：右下角浮层，任何页面都看得到 -->
       <VerifyHud />
       <ToastHost />
+      <!-- 输入框右键菜单（全选 / 复制 / 粘贴）：挂在 document 捕获阶段，全局生效 -->
+      <InputContextMenu />
     </div>
   </div>
 </template>
