@@ -2107,13 +2107,14 @@ onUnmounted(() => {
                     <button
                       v-else-if="info.scriptChanged"
                       type="button"
-                      class="qc-tag changed qc-tag-btn"
-                      title="打开窗口，比对原版脚本与当前 MOD 脚本的差异"
+                      class="qc-diff-btn"
+                      title="打开独立窗口，比对原版脚本与当前 MOD 脚本的差异（差异行淡黄色高亮）"
                       :disabled="diffOpening"
                       @click="openScriptDiff(info)"
                     >
-                      <Icon name="code" :size="11" />
-                      脚本比对
+                      <Icon name="code" :size="12" />
+                      <span>脚本比对</span>
+                      <Icon name="external" :size="11" class="qc-diff-open" />
                     </button>
                     <span v-if="info.soundOnly" class="qc-tag sound">仅替换声音</span>
                   </div>
@@ -3492,6 +3493,7 @@ onUnmounted(() => {
 
 .qc-wtags {
   display: flex;
+  align-items: center;
   gap: 5px;
   flex-wrap: wrap;
 }
@@ -3506,30 +3508,53 @@ onUnmounted(() => {
   border: 1px solid var(--border);
 }
 
-.qc-tag.changed {
-  color: var(--warn-text);
-  background: var(--warn-soft);
-  border-color: transparent;
-}
-
-/* 「脚本比对」按钮：沿用改动标签的配色，但要有能点的样子 */
-.qc-tag-btn {
+/* 「脚本比对」是动作按钮，不是标签：白底实边 + 轻微投影，与全局 .btn 家族同一语言；
+   配色沿用差异语义的琥珀色，一眼能和旁边的「自定义脚本 / 仅替换声音」标签区分开 */
+.qc-diff-btn {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  cursor: pointer;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--warn-line, var(--border));
+  background: var(--panel);
+  color: var(--warn-text);
   font-family: inherit;
-  transition: border-color 0.13s, background 0.13s;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(22, 27, 37, 0.07);
+  transition: background 0.13s, border-color 0.13s, color 0.13s, box-shadow 0.13s,
+    transform 0.1s;
 }
 
-.qc-tag-btn:hover:not(:disabled) {
-  border-color: var(--warn-line, var(--border));
-  background: color-mix(in srgb, var(--warn) 20%, transparent);
+.qc-diff-btn:hover:not(:disabled) {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  box-shadow: 0 2px 6px rgba(22, 27, 37, 0.1);
 }
 
-.qc-tag-btn:disabled {
-  opacity: 0.6;
+.qc-diff-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+
+.qc-diff-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--warn) 55%, transparent);
+  outline-offset: 2px;
+}
+
+.qc-diff-btn:disabled {
+  opacity: 0.5;
   cursor: default;
+}
+
+.qc-diff-btn .qc-diff-open {
+  opacity: 0.7;
+  margin-left: 1px;
 }
 
 .qc-tag.custom {
