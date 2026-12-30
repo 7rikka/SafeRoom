@@ -3,7 +3,13 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { api, toMessage } from "@/api";
 import { useToast } from "@/composables/useToast";
-import { applyVolume, previewGain } from "@/composables/useMediaVolume";
+import {
+  applyVolume,
+  previewGain,
+  previewMuted,
+  previewVolume,
+  setPreviewVolume,
+} from "@/composables/useMediaVolume";
 import type {
   QcIssue,
   QcRefFile,
@@ -806,6 +812,88 @@ const firePick = ref<Record<string, string>>({});
 /** 某把武器试听用几发；缺省 5 */
 const shots = ref<Record<string, number>>({});
 
+/** 试听音量（全局共用，存 localStorage；和文件抽屉 / 音频分析里的音量是同一个） */
+const volPct = ref(Math.round(previewVolume() * 100));
+const volMuted = ref(previewMuted());
+/** 试听进度：progTotal > 0 表示当前走的是可定位的排程播放，进度条可拖 */
+const progNow = ref(0);
+const progTotal = ref(0);
+let progRaf = 0;
+/** 每次拖动进度条自增：正在等播完的排程看到它变了就按新位置重排 */
+let playEpoch = 0;
+let seekTarget = 0;
+/** 排程播放的等待唤醒函数（停播 / 拖动进度条时立刻叫醒） */
+const scheduleWaiters = new Set<() => void>();
+
+function fmtSec(sec: number): string {
+  return (Number.isFinite(sec) && sec > 0 ? sec : 0).toFixed(1);
+}
+
+function stopProgress() {
+  if (progRaf) {
+    cancelAnimationFrame(progRaf);
+    progRaf = 0;
+  }
+  playEpoch++;
+  seekTarget = 0;
+  progNow.value = 0;
+  progTotal.value = 0;
+}
+
+function wakeScheduleWaiters() {
+  for (const w of [...scheduleWaiters]) w();
+  scheduleWaiters.clear();
+}
+
+/** 只停排程里的音源，不动 runToken / 播放状态（拖动进度条时用） */
+function stopScheduledNodes() {
+  for (const src of [...activeSources]) {
+    try {
+      src.onended = null;
+      src.stop();
+    } catch {
+      // 还没 start / 已经停过：忽略
+    }
+  }
+  activeSources.clear();
+}
+
+/** 音量变了：立刻套到正在响的 Web Audio 排程与 HTMLAudio 回退路径上 */
+function applyPreviewVolume() {
+  setPreviewVolume(volPct.value / 100, volMuted.value);
+  if (fireMaster) {
+    try {
+      fireMaster.gain.setTargetAtTime(previewGain(), fireMaster.context.currentTime, 0.015);
+    } catch {
+      fireMaster.gain.value = previewGain();
+    }
+  }
+  for (const el of audioPool) applyVolume(el);
+}
+
+function onVolume(e: Event) {
+  const v = Number((e.target as HTMLInputElement).value);
+  if (!Number.isFinite(v)) return;
+  volPct.value = Math.max(0, Math.min(100, Math.round(v)));
+  volMuted.value = false;
+  applyPreviewVolume();
+}
+
+function toggleMute() {
+  volMuted.value = !volMuted.value;
+  applyPreviewVolume();
+}
+
+function onSeek(e: Event) {
+  const v = Number((e.target as HTMLInputElement).value);
+  if (!Number.isFinite(v) || !progTotal.value || playingWeapon.value === null) return;
+  seekTarget = Math.max(0, Math.min(progTotal.value, v));
+  progNow.value = seekTarget;
+  playEpoch++;
+  stopScheduledNodes();
+  wakeScheduleWaiters();
+}
+
 /** 音频 data URL 缓存：同一个音效文件读一次就够 */
 const soundCache = new Map<string, string>();
 const soundPending = new Map<string, Promise<string>>();
@@ -899,6 +987,7 @@ function stopPlayback() {
   runToken++;
   for (const wake of [...pendingSleeps]) wake();
   pendingSleeps.clear();
+  wakeScheduleWaiters();
   for (const el of [...audioPool]) {
     try {
       el.pause();
@@ -909,14 +998,8 @@ function stopPlayback() {
     }
   }
   audioPool.clear();
-  for (const src of [...activeSources]) {
-    try {
-      src.stop();
-    } catch {
-      // 还没 start / 已经停过：忽略
-    }
-  }
-  activeSources.clear();
+  stopScheduledNodes();
+  stopProgress();
   playingWeapon.value = null;
   playingLabel.value = "";
 }
@@ -1040,6 +1123,7 @@ function endPlayback(token: number) {
   if (token !== runToken) return;
   playingWeapon.value = null;
   playingLabel.value = "";
+  stopProgress();
 }
 
 /* ---- 武器 / 声音的小工具 ---- */
@@ -1225,23 +1309,24 @@ function statCells(info: WeaponInfo): StatCell[] {
 
 /* ---- 试听动作 ---- */
 
-function waitSourceEnded(src: AudioBufferSourceNode, maxMs: number): Promise<void> {
+/** 等排程里最晚结束的那个音源播完；停播 / 拖动进度条会立刻唤醒（不必等到超时） */
+function waitScheduled(src: AudioBufferSourceNode, maxMs: number): Promise<void> {
   return new Promise((resolve) => {
     let settled = false;
+    let timer = 0;
     const finish = () => {
       if (settled) return;
       settled = true;
-      pendingSleeps.delete(finish);
+      scheduleWaiters.delete(finish);
+      window.clearTimeout(timer);
       resolve();
     };
-    // stopPlayback 会立刻唤醒，不用等这一发声播完（或等到超时）
-    pendingSleeps.add(finish);
-    const prev = src.onended;
-    src.onended = (ev) => {
-      if (prev) prev.call(src, ev);
+    timer = window.setTimeout(finish, maxMs);
+    scheduleWaiters.add(finish);
+    src.onended = () => {
+      activeSources.delete(src);
       finish();
     };
-    window.setTimeout(finish, maxMs);
   });
 }
 
@@ -1286,64 +1371,160 @@ function audibleEnd(buf: AudioBuffer): number {
   return end;
 }
 
-/** 连发（Web Audio 排程）：一次射击 = 开火声 + 模型动画里定义的动作声（拉栓、推栓、泵动，或单发装填的整套装填）。
+/** 一次试听排成一条时间轴：每条音源有起点 / 终点，终点到点就停。
+ *  进度条、拖动定位、音量都只认这一套时间轴。 */
+interface TimelineStep {
+  buffer: AudioBuffer;
+  /** 相对试听开始的时间（秒） */
+  at: number;
+  /** 相对试听开始的停止时间（秒） */
+  end: number;
+  /** true = 被下一发声抢先掐断（开火被下一发顶掉）；false = 自然播完有声内容 */
+  cut: boolean;
+}
+
+interface Timeline {
+  steps: TimelineStep[];
+  total: number;
+}
+
+/** 解出一个事件全部可播的 wave（随机池）；都读不到 / 解不出返回空数组 */
+async function loadEventBuffers(sound: WeaponSound, token: number): Promise<AudioBuffer[]> {
+  const out: AudioBuffer[] = [];
+  for (const w of sound.waves) {
+    if (w.source === "missing") continue;
+    if (token !== runToken) return [];
+    try {
+      out.push(await loadSoundBuffer(w.path));
+    } catch {
+      // 这条读不到 / 解不了，跳过
+    }
+  }
+  return out;
+}
+
+function pickBuf(bufs: AudioBuffer[]): AudioBuffer {
+  return bufs[Math.floor(Math.random() * bufs.length)];
+}
+
+/** 连发时间轴：一次射击 = 开火声 + 模型动画里定义的动作声（拉栓、推栓、泵动，或单发装填的整套装填）。
  *  - 开火声排在每发起点，到下一发开火时掐掉上一发（游戏里同一把武器都在 CHAN_WEAPON 声道上，
  *    新的一发会顶掉还没播完的上一发），掐断前 6ms 淡出；
  *  - 动作声在 CHAN_ITEM 等其它声道，不会被下一发顶掉，按模型动画时间点跟播、放完整；
- *  - 单发装填武器（如榴弹发射器）的两发间隔取装填动画时长，而不是脚本里的 CycleTime。
- *  返回实际排上的发数（0 = 解码不出可用音频，交给 DOM 回退） */
-async function fireShotsWebAudio(
+ *  - 单发装填武器（如榴弹发射器）的两发间隔取装填动画时长，而不是脚本里的 CycleTime。 */
+async function buildFireTimeline(
   info: WeaponInfo,
   sound: WeaponSound,
   count: number,
   token: number,
-  ctx: AudioContext,
-): Promise<number> {
-  const waves = sound.waves.filter((w) => w.source !== "missing");
-  if (!waves.length) return 0;
-  const buffers: AudioBuffer[] = [];
-  for (const wave of waves) {
-    if (token !== runToken) return 0;
-    try {
-      buffers.push(await loadSoundBuffer(wave.path));
-    } catch {
-      // 这条读不到 / 解不了，换下一条
-    }
-  }
-  if (token !== runToken) return 0;
-  if (!buffers.length) return 0;
-
-  const gap = fireIntervalSec(info);
-  // 每发后的动作音效（拉栓 / 推栓 / 泵动 / 单发装填）：按事件找到对应的可播事件并解码
-  const cycleActions: Array<{ at: number; buffers: AudioBuffer[] }> = [];
+  startAt = 0,
+): Promise<Timeline | null> {
+  const fireBufs = await loadEventBuffers(sound, token);
+  if (token !== runToken || !fireBufs.length) return null;
+  const actions: Array<{ at: number; bufs: AudioBuffer[] }> = [];
   for (const act of info.fireCycle?.actions ?? []) {
     if (!(act.at >= 0)) continue;
     const actSound = cycleActionSound(info, act.event);
     if (!actSound) continue;
-    const abufs: AudioBuffer[] = [];
-    for (const w of actSound.waves.filter((w) => w.source !== "missing")) {
-      if (token !== runToken) return 0;
-      try {
-        abufs.push(await loadSoundBuffer(w.path));
-      } catch {
-        // 这条读不到 / 解不了，换下一条
-      }
-    }
-    if (abufs.length) cycleActions.push({ at: act.at, buffers: abufs });
+    const abufs = await loadEventBuffers(actSound, token);
+    if (token !== runToken) return null;
+    if (abufs.length) actions.push({ at: act.at, bufs: abufs });
   }
-  if (token !== runToken) return 0;
+  if (token !== runToken) return null;
 
+  const gap = fireIntervalSec(info);
+  const steps: TimelineStep[] = [];
+  let total = startAt;
+  for (let i = 0; i < count; i++) {
+    const at = startAt + i * gap;
+    // 开火声：除了最后一发，都在下一发起点掐断（最后一发放完整段尾音）
+    const fb = pickBuf(fireBufs);
+    if (i < count - 1) {
+      steps.push({ buffer: fb, at, end: at + gap, cut: true });
+      total = Math.max(total, at + gap);
+    } else {
+      const end = at + audibleEnd(fb);
+      steps.push({ buffer: fb, at, end, cut: false });
+      total = Math.max(total, end);
+    }
+    // 每发后的动作声（最后一发之后照样拉栓 / 装填）；落在下一发之后的动作会被下一发打断，不排
+    for (const act of actions) {
+      if (i < count - 1 && act.at >= gap - 0.005) continue;
+      const ab = pickBuf(act.bufs);
+      const aat = at + act.at;
+      const aend = aat + audibleEnd(ab);
+      steps.push({ buffer: ab, at: aat, end: aend, cut: false });
+      total = Math.max(total, aend);
+    }
+  }
+  return { steps, total };
+}
+
+/** 顺序时间轴：一条放完（有声部分）再放下一条；`reps` 用于霰弹「装填霰弹」按弹匣量重复 */
+async function buildSeqTimeline(
+  list: Array<{ sound: WeaponSound; reps?: number }>,
+  token: number,
+  startAt = 0,
+): Promise<Timeline> {
+  const steps: TimelineStep[] = [];
+  let cursor = startAt;
+  for (const { sound, reps = 1 } of list) {
+    const bufs = await loadEventBuffers(sound, token);
+    if (token !== runToken) return { steps: [], total: startAt };
+    if (!bufs.length) continue;
+    for (let r = 0; r < reps; r++) {
+      const buf = pickBuf(bufs);
+      const end = cursor + audibleEnd(buf);
+      steps.push({ buffer: buf, at: cursor, end, cut: false });
+      cursor = end;
+    }
+  }
+  return { steps, total: cursor };
+}
+
+/** 换弹按事件先后（拔匣 → 插匣 → 锁紧 → 拉栓 / 上膛 …），霰弹的「装填霰弹」按弹匣量重复 */
+function reloadPlan(info: WeaponInfo): Array<{ sound: WeaponSound; reps: number }> {
+  return reloadSounds(info).map((sound) => ({
+    sound,
+    reps: /loadshell/i.test(sound.event) ? shellCount(info) : 1,
+  }));
+}
+
+/** 把时间轴交给 Web Audio 排上：从 `from` 秒处开始，返回 "done" / "seek"（用户拖了进度条） / "stop" */
+async function scheduleTimeline(
+  ctx: AudioContext,
+  steps: TimelineStep[],
+  from: number,
+  token: number,
+): Promise<"done" | "seek" | "stop"> {
+  const epoch = playEpoch;
   const master = getFireMaster(ctx);
   master.gain.value = previewGain();
   const fade = 0.006;
   const lead = 0.03;
   const t0 = ctx.currentTime + lead;
+
+  if (progRaf) cancelAnimationFrame(progRaf);
+  const tick = () => {
+    progNow.value = Math.min(progTotal.value, Math.max(0, from + Math.max(0, ctx.currentTime - t0)));
+    progRaf = requestAnimationFrame(tick);
+  };
+  progRaf = requestAnimationFrame(tick);
+
   let lastSrc: AudioBufferSourceNode | null = null;
   let lastEnd = 0;
-  /** 排一个源；`cutAt` 不为空时到点前 6ms 淡出并掐断，否则放完整段 */
-  const schedule = (buffer: AudioBuffer, when: number, cutAt: number | null) => {
+  for (const st of steps) {
+    if (st.end <= from + 0.0005) continue;
+    const startAt = Math.max(st.at, from);
+    const bufOffset = startAt - st.at;
+    if (bufOffset >= st.buffer.duration - 0.002) continue;
+    const remaining = st.end - startAt;
+    if (remaining <= 0.002) continue;
+    const when = t0 + (startAt - from);
+    const playDur = Math.min(remaining, st.buffer.duration - bufOffset);
+
     const src = ctx.createBufferSource();
-    src.buffer = buffer;
+    src.buffer = st.buffer;
     const gain = ctx.createGain();
     src.connect(gain);
     gain.connect(master);
@@ -1351,48 +1532,56 @@ async function fireShotsWebAudio(
     activeSources.add(src);
     src.onended = () => activeSources.delete(src);
     // 必须先 start 再 stop：AudioScheduledSourceNode.stop() 在 start() 之前调用会抛
-    // InvalidStateError（cannot call stop without calling start first），之前先 stop 导致
-    // 连发第一发排完就异常退出、界面卡在「开火 × N…」
-    src.start(when);
-    let end: number;
-    if (cutAt != null) {
-      if (cutAt - when > fade * 2) {
-        gain.gain.setValueAtTime(1, cutAt - fade);
-        gain.gain.linearRampToValueAtTime(0, cutAt);
-      }
-      src.stop(cutAt);
-      end = cutAt;
-    } else {
-      // 放到有声内容结束就停：wav 尾部的静音不计入播放时长，按钮不用陪着等
-      end = when + audibleEnd(buffer);
-      src.stop(end);
+    // InvalidStateError（之前先 stop 导致连发第一发排完就异常退出、界面卡在「开火 × N…」）
+    src.start(when, bufOffset);
+    if (st.cut && playDur > fade * 2) {
+      gain.gain.setValueAtTime(1, when + playDur - fade);
+      gain.gain.linearRampToValueAtTime(0, when + playDur);
     }
-    if (end >= lastEnd) {
-      lastEnd = end;
+    src.stop(when + playDur);
+    const endAbs = when + playDur;
+    if (endAbs >= lastEnd) {
+      lastEnd = endAbs;
       lastSrc = src;
     }
-  };
-
-  for (let i = 0; i < count; i++) {
-    if (token !== runToken) return i;
-    const at = t0 + i * gap;
-    // 开火声：除了最后一发，都在下一发起点掐断（放完整段尾音）
-    schedule(
-      buffers[Math.floor(Math.random() * buffers.length)],
-      at,
-      i < count - 1 ? at + gap : null,
-    );
-    // 每发后的动作声（最后一发之后照样拉栓 / 装填）；落在下一发之后的动作会被下一发打断，不排
-    for (const act of cycleActions) {
-      if (i < count - 1 && act.at >= gap - 0.005) continue;
-      schedule(act.buffers[Math.floor(Math.random() * act.buffers.length)], at + act.at, null);
-    }
   }
-  if (!lastSrc) return 0;
+
+  if (!lastSrc) {
+    cancelAnimationFrame(progRaf);
+    progRaf = 0;
+    if (token !== runToken) return "stop";
+    if (epoch !== playEpoch) return "seek";
+    progNow.value = progTotal.value;
+    return "done";
+  }
   // 等最晚结束的那个源（最后一发的开火尾音或收尾动作声）播完再复位按钮
-  const tailMs = Math.min(30000, Math.max(1000, Math.round((lastEnd - ctx.currentTime + 0.35) * 1000)));
-  await waitSourceEnded(lastSrc, tailMs);
-  return count;
+  const tailMs = Math.min(30000, Math.max(600, Math.round((lastEnd - ctx.currentTime + 0.35) * 1000)));
+  await waitScheduled(lastSrc, tailMs);
+  cancelAnimationFrame(progRaf);
+  progRaf = 0;
+  if (token !== runToken) return "stop";
+  if (epoch !== playEpoch) return "seek";
+  progNow.value = progTotal.value;
+  return "done";
+}
+
+/** 按时间轴播放；期间用户拖进度条就从新位置重排剩下的音源，直到播完 / 停播。
+ *  返回是否真的排上了音源（false 交给 DOM 回退） */
+async function runTimeline(timeline: Timeline, token: number): Promise<boolean> {
+  if (!timeline.steps.length || token !== runToken) return false;
+  progTotal.value = Math.max(0.01, timeline.total);
+  progNow.value = 0;
+  let from = 0;
+  while (token === runToken) {
+    const ctx = getFireCtx();
+    if (!ctx) return false;
+    const res = await scheduleTimeline(ctx, timeline.steps, from, token);
+    if (res === "done" || res === "stop" || token !== runToken) return true;
+    // 用户拖了进度条：从新位置继续
+    from = Math.max(0, Math.min(seekTarget, Math.max(0, timeline.total - 0.02)));
+    progNow.value = from;
+  }
+  return true;
 }
 
 /** 连发（DOM 回退）：没有 AudioContext / 解码失败时用，含每发后的动作声 */
@@ -1440,35 +1629,35 @@ async function fireShotsDom(
   return played;
 }
 
-/** 按当前射速连发 `count` 发：下一发掐掉上一发（和游戏里同一个武器声道一致） */
-async function fireShots(
+/** 开火 + 换弹的时间轴：连发之后再接整段换弹（单发装填武器不补换弹） */
+async function buildFireReloadTimeline(
   info: WeaponInfo,
   sound: WeaponSound,
   count: number,
+  hasReload: boolean,
   token: number,
-): Promise<number> {
-  const ctx = getFireCtx();
-  if (ctx) {
-    try {
-      const played = await fireShotsWebAudio(info, sound, count, token, ctx);
-      if (played > 0 || token !== runToken) return played;
-    } catch {
-      // 排程中途意外（上下文被关 / 参数异常等）：先停掉已排上的，退回 HTMLAudio 路径
-      for (const src of [...activeSources]) {
-        try {
-          src.stop();
-        } catch {
-          // 已停过：忽略
-        }
-      }
-      activeSources.clear();
-      if (token !== runToken) return 0;
+): Promise<Timeline | null> {
+  const steps: TimelineStep[] = [];
+  let total = 0;
+  const fire = await buildFireTimeline(info, sound, count, token);
+  if (token !== runToken) return null;
+  if (fire?.steps.length) {
+    steps.push(...fire.steps);
+    total = fire.total;
+  }
+  if (hasReload) {
+    const startAt = steps.length ? total + 0.09 : 0;
+    const rel = await buildSeqTimeline(reloadPlan(info), token, startAt);
+    if (token !== runToken) return null;
+    if (rel.steps.length) {
+      steps.push(...rel.steps);
+      total = Math.max(total, rel.total);
     }
   }
-  return fireShotsDom(info, sound, count, token);
+  return steps.length ? { steps, total } : null;
 }
 
-/** 换弹序列：按事件先后（拔匣 → 插匣 → 锁紧 → 拉栓 / 上膛 …），霰弹的「装填霰弹」按弹匣量重复 */
+/** 换弹序列（DOM 回退）：按事件先后（拔匣 → 插匣 → 锁紧 → 拉栓 / 上膛 …），霰弹的「装填霰弹」按弹匣量重复 */
 async function reloadPlay(info: WeaponInfo, token: number): Promise<boolean> {
   let any = false;
   for (const sound of reloadSounds(info)) {
@@ -1491,7 +1680,24 @@ async function playFire(info: WeaponInfo) {
   const count = shotsOf(info);
   const token = beginPlayback(info, `开火 × ${count}`);
   try {
-    const played = await fireShots(info, sound, count, token);
+    let played = false;
+    const ctx = getFireCtx();
+    if (ctx) {
+      try {
+        const timeline = await buildFireTimeline(info, sound, count, token);
+        if (token !== runToken) return;
+        if (timeline) played = await runTimeline(timeline, token);
+      } catch {
+        // 排程中途意外（上下文被关 / 参数异常等）：停掉已排上的，退回 HTMLAudio 路径
+        stopScheduledNodes();
+        if (token !== runToken) return;
+      }
+    }
+    if (!played && token === runToken) {
+      const n = await fireShotsDom(info, sound, count, token);
+      if (token !== runToken) return;
+      played = n > 0;
+    }
     if (token !== runToken) return;
     if (!played) playHint.value = "没读到可播放的开火音频文件（MOD 和原版里都没有）。";
   } finally {
@@ -1507,12 +1713,31 @@ async function playFireReload(info: WeaponInfo) {
   const hasReload = reloadSounds(info).length > 0 && !info.fireCycle?.autoReload;
   const token = beginPlayback(info, hasReload ? `开火 × ${count} → 换弹` : `开火 × ${count}`);
   try {
-    const played = await fireShots(info, sound, count, token);
-    if (token !== runToken) return;
+    let played = false;
     let reloaded = false;
-    if (hasReload) {
-      await sleep(90);
-      reloaded = await reloadPlay(info, token);
+    const ctx = getFireCtx();
+    if (ctx) {
+      try {
+        const timeline = await buildFireReloadTimeline(info, sound, count, hasReload, token);
+        if (token !== runToken) return;
+        if (timeline) {
+          played = await runTimeline(timeline, token);
+          reloaded = hasReload;
+        }
+      } catch {
+        stopScheduledNodes();
+        if (token !== runToken) return;
+      }
+    }
+    if (!played && token === runToken) {
+      const n = await fireShotsDom(info, sound, count, token);
+      if (token !== runToken) return;
+      played = n > 0;
+      if (hasReload) {
+        await sleep(90);
+        if (token !== runToken) return;
+        reloaded = await reloadPlay(info, token);
+      }
     }
     if (token !== runToken) return;
     if (!played && !reloaded) playHint.value = "没读到可播放的开火 / 换弹音频文件。";
@@ -1525,7 +1750,19 @@ async function playReload(info: WeaponInfo) {
   if (!reloadSounds(info).length) return;
   const token = beginPlayback(info, "换弹");
   try {
-    const ok = await reloadPlay(info, token);
+    let ok = false;
+    const ctx = getFireCtx();
+    if (ctx) {
+      try {
+        const timeline = await buildSeqTimeline(reloadPlan(info), token);
+        if (token !== runToken) return;
+        if (timeline.steps.length) ok = await runTimeline(timeline, token);
+      } catch {
+        stopScheduledNodes();
+        if (token !== runToken) return;
+      }
+    }
+    if (!ok && token === runToken) ok = await reloadPlay(info, token);
     if (token !== runToken) return;
     if (!ok) playHint.value = "没读到可播放的换弹音频文件。";
   } finally {
@@ -1539,13 +1776,29 @@ async function playRole(info: WeaponInfo, kind: "deploy" | "zoom") {
   const token = beginPlayback(info, ROLE_LABEL[kind]);
   try {
     let any = false;
-    for (const sound of list) {
-      if (token !== runToken) return;
-      const el = await playSoundOnce(sound, token);
-      if (token !== runToken) return;
-      if (!el) continue;
-      any = true;
-      await waitEnded(el, 4000);
+    const ctx = getFireCtx();
+    if (ctx) {
+      try {
+        const timeline = await buildSeqTimeline(
+          list.map((sound) => ({ sound })),
+          token,
+        );
+        if (token !== runToken) return;
+        if (timeline.steps.length) any = await runTimeline(timeline, token);
+      } catch {
+        stopScheduledNodes();
+        if (token !== runToken) return;
+      }
+    }
+    if (!any && token === runToken) {
+      for (const sound of list) {
+        if (token !== runToken) return;
+        const el = await playSoundOnce(sound, token);
+        if (token !== runToken) return;
+        if (!el) continue;
+        any = true;
+        await waitEnded(el, 4000);
+      }
     }
     if (token !== runToken) return;
     if (!any) playHint.value = `没读到可播放的${ROLE_LABEL[kind]}音频文件。`;
@@ -1558,10 +1811,24 @@ async function playSingle(info: WeaponInfo, sound: WeaponSound) {
   if (!playable(sound)) return;
   const token = beginPlayback(info, `试听「${sound.label}」`);
   try {
-    const el = await playSoundOnce(sound, token);
-    if (token !== runToken) return;
-    if (!el) playHint.value = `「${sound.event}」的音频文件读不到。`;
-    else await waitEnded(el, 4000);
+    let ok = false;
+    const ctx = getFireCtx();
+    if (ctx) {
+      try {
+        const timeline = await buildSeqTimeline([{ sound }], token);
+        if (token !== runToken) return;
+        if (timeline.steps.length) ok = await runTimeline(timeline, token);
+      } catch {
+        stopScheduledNodes();
+        if (token !== runToken) return;
+      }
+    }
+    if (!ok && token === runToken) {
+      const el = await playSoundOnce(sound, token);
+      if (token !== runToken) return;
+      if (!el) playHint.value = `「${sound.event}」的音频文件读不到。`;
+      else await waitEnded(el, 4000);
+    }
   } finally {
     endPlayback(token);
   }
@@ -2245,6 +2512,45 @@ onUnmounted(() => {
                     <span v-if="playingWeapon === info.key && playingLabel" class="qc-au-now">
                       {{ playingLabel }}…
                     </span>
+                  </div>
+                  <!-- 进度条 + 音量：所有试听动作共用同一条时间轴（拖动可跳到该位置）；音量与文件预览等共用一份记录 -->
+                  <div class="qc-au-player">
+                    <span class="qc-au-time mono" title="已播放 / 总时长">
+                      {{ fmtSec(progNow) }} / {{ fmtSec(progTotal) }} 秒
+                    </span>
+                    <input
+                      class="qc-au-seek"
+                      type="range"
+                      min="0"
+                      :max="progTotal || 0.01"
+                      step="0.01"
+                      :value="progNow"
+                      :disabled="playingWeapon === null || progTotal <= 0"
+                      aria-label="试听播放进度"
+                      :title="progTotal > 0 ? '拖动可跳到该位置' : '播放后可拖动进度'"
+                      @input="onSeek"
+                    />
+                    <button
+                      type="button"
+                      class="qc-au-vol-btn"
+                      :class="{ muted: volMuted || volPct === 0 }"
+                      :title="volMuted ? '取消静音' : '静音'"
+                      @click="toggleMute"
+                    >
+                      <Icon name="audio" :size="13" />
+                    </button>
+                    <input
+                      class="qc-au-vol"
+                      type="range"
+                      min="0"
+                      max="100"
+                      step="1"
+                      :value="volMuted ? 0 : volPct"
+                      aria-label="试听音量"
+                      title="音量"
+                      @input="onVolume"
+                    />
+                    <span class="qc-au-vol-val mono">{{ volMuted ? 0 : volPct }}%</span>
                   </div>
                   <p v-if="playHint" class="qc-au-hint">{{ playHint }}</p>
                 </div>
@@ -3753,6 +4059,79 @@ onUnmounted(() => {
   margin: 6px 0 0;
   font-size: 11px;
   color: var(--warn-text);
+}
+
+/* 试听进度条 + 音量 */
+.qc-au-player {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.qc-au-time {
+  flex: 0 0 auto;
+  min-width: 92px;
+  font-size: 10.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.qc-au-seek {
+  flex: 1 1 auto;
+  min-width: 80px;
+  height: 4px;
+  accent-color: var(--accent, var(--brand));
+  cursor: pointer;
+}
+
+.qc-au-seek:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.qc-au-vol-btn {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2, var(--fill));
+  color: var(--text-2);
+  cursor: pointer;
+  transition: color 0.12s, border-color 0.12s;
+}
+
+.qc-au-vol-btn:hover {
+  color: var(--text);
+  border-color: var(--accent-line, var(--border));
+}
+
+.qc-au-vol-btn.muted {
+  color: var(--text-3);
+  opacity: 0.6;
+}
+
+.qc-au-vol {
+  flex: 0 0 72px;
+  width: 72px;
+  height: 4px;
+  accent-color: var(--accent, var(--brand));
+  cursor: pointer;
+}
+
+.qc-au-vol-val {
+  flex: 0 0 auto;
+  min-width: 30px;
+  text-align: right;
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 改动内容 */

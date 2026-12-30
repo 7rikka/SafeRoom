@@ -63,3 +63,28 @@ export function rememberVolume(el: HTMLAudioElement) {
 export function previewGain(): number {
   return muted ? 0 : volume;
 }
+
+/** 记住的音量档位（0~1，静音时仍保留静音前的值） */
+export function previewVolume(): number {
+  return volume;
+}
+
+export function previewMuted(): boolean {
+  return muted;
+}
+
+/**
+ * 试听面板的滑块 / 静音按钮调用：更新模块级音量并写入 localStorage。
+ * 调用方随后负责把它套到正在播的音频节点上（[`applyVolume`] / Web Audio 的 master gain）。
+ */
+export function setPreviewVolume(nextVolume: number, nextMuted: boolean): void {
+  const v = Number.isFinite(nextVolume) ? Math.min(1, Math.max(0, nextVolume)) : 1;
+  volume = v;
+  muted = nextMuted;
+  try {
+    localStorage.setItem(VOLUME_KEY, String(volume));
+    localStorage.setItem(MUTED_KEY, muted ? "1" : "0");
+  } catch {
+    // 存储被禁（隐私模式）也不该让预览挂掉，只是记不住而已
+  }
+}
