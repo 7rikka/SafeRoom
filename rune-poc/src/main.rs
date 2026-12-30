@@ -416,8 +416,13 @@ struct App {
     qc_weapon_key: String,
     /// 多把武器时选中的那把
     qc_weapon_sel: usize,
-    /// 脚本比对浮层（None = 没打开）
+    /// 脚本比对（None = 没打开 / 内容未加载）；独立窗口见 `views::qc_weapon::diff_window_view`
     qc_diff: Option<views::qc_weapon::DiffView>,
+    /// 脚本比对独立窗口是否已打开 / 已应用的标题 / 窗口已画到哪一版内容 / 待滚到首处差异
+    diff_win_open: bool,
+    diff_win_title: String,
+    diff_seen_rev: u64,
+    diff_scroll_pending: Option<(u64, u8)>,
     /// 音效试听（质检武器页 / 物品档案共用一条播放通道）
     audition: audition::Audition,
     /// 质检武器页试听：手动挑的开火声事件 + 枪数输入
@@ -7526,6 +7531,10 @@ fn init() -> App {
         qc_weapon_key: String::new(),
         qc_weapon_sel: 0,
         qc_diff: None,
+        diff_win_open: false,
+        diff_win_title: String::new(),
+        diff_seen_rev: 0,
+        diff_scroll_pending: None,
         audition: audition::Audition::new(),
         qc_fire_pick: String::new(),
         qc_shots: rune::TextEdit::new("5"),
@@ -8187,10 +8196,6 @@ fn setup(s: &mut App, waker: Waker) {
 /// 但只有读数真正更新时才返回 `true`，避免每帧重建整棵视图树造成掉帧。
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::ZERO);
-    // 脚本比对：搜索框内容变了就重算命中高亮 / 计数
-    if let Some(v) = s.qc_diff.as_mut() {
-        v.sync_search();
-    }
     // 音效试听：刷新进度 / 播完自动归位
     if !s.audition.key.is_empty() {
         s.audition.tick();
@@ -9578,9 +9583,6 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(qd) = views::qc_dialog::qc_dialog(s, k) {
         root = root.child(qd);
-    }
-    if let Some(sd) = views::qc_weapon::script_diff_overlay(s, k) {
-        root = root.child(sd);
     }
     if s.fav_open {
         root = root.child(views::workshop::favorites_dialog(s, k));

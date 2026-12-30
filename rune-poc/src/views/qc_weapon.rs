@@ -1,4 +1,4 @@
-//! 质检弹窗「武器」页签 + 脚本比对浮层。
+//! 质检弹窗「武器」页签 + 脚本比对独立窗口。
 //!
 //! 对齐主线：
 //! - `c8a397e` 质检新增「武器」页签，展示武器改动、数值来源与音效试听
@@ -6,19 +6,31 @@
 //! - `c95fa57` / `367fdc6` / `53327a2` / `37e7733` 连发试听按射击循环精确排程：
 //!   每发开火声 + 模型动画里的拉栓 / 装填动作声，开火声在下一发起点掐断（[`crate::playback`]）
 //! - `c9f69e0` 试听进度条与音量 / 静音控制
-//! - `b5d91a0` / `3819de4` / 脚本比对：差异高亮、差异块跳转（连续差异行合并成一块）、
-//!   全文搜索（命中高亮 + 计数 + Enter / Shift+Enter 切换 + 清空）、复制原版 / MOD
+//! - `b5d91a0` / `3819de4` / `script_diff.rs`：脚本比对是独立窗口（拖到副屏并排看），
+//!   差异高亮、差异块跳转（连续差异行合并成一块）、全文搜索（命中高亮 + 计数 +
+//!   Enter / Shift+Enter 切换 + 清空）、复制原版 / MOD；两栏脚本正文用
+//!   [`El::selectable`] 鼠标拉选 / Ctrl+C / Ctrl+A，右键「全选 / 复制」
 //!
 //! 数据来自 `crate::weapons`（与主线同一个 `weapons.rs` 原样移植）。
 
-use rune::{Color, El, ScrollSpec, Shadow, Span, TextStyle, Tx, col, el, hex, icon, row, text};
+use std::time::{Duration, Instant};
+
+use rune::{Color, Cx, El, ScrollSpec, Span, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::icons::{CHEVRON_LEFT, CHEVRON_RIGHT, COPY, PAUSE, PLAY, X};
 use crate::playback;
-use crate::theme::tok;
+use crate::theme::{self, tok};
 use crate::weapons::{self, StatVal, WeaponInfo, WeaponReport, WeaponSound};
 use crate::App;
+
+/// 脚本比对窗口的键（与 `App.diff_win_open` 一起保证同窗口只开一个）
+pub const DIFF_WIN_KEY: &str = "script-diff";
+const DIFF_WIN_W: f32 = 1180.0;
+const DIFF_WIN_H: f32 = 760.0;
+const DIFF_WIN_MIN: (f32, f32) = (760.0, 440.0);
+/// 提示语（已复制…）停留时长
+const HINT_MS: u64 = 1600;
 
 /* ------------------------------------------------------------------ */
 /* 状态                                                                */
@@ -32,12 +44,18 @@ pub struct HitRange {
     pub idx: usize,
 }
 
-/// 脚本比对浮层的数据：两边原文 + 逐行差异标记 + 差异块 + 搜索命中
+/// 脚本比对窗口的数据：两边原文 + 逐行差异标记 + 差异块 + 搜索命中
 pub struct DiffView {
     pub script: String,
     pub name: String,
+    pub print_name: String,
     pub custom: bool,
     pub error: Option<String>,
+    /// 每载入一份新比对内容就递增：窗口按它判断要不要清旧选区 / 回到第一处差异
+    pub rev: u64,
+    /// 窗口里的操作提示（已复制…），超时自动消失
+    pub hint: String,
+    pub hint_at: Option<Instant>,
     /// 左侧（原版）与右侧（MOD）逐行文本
     pub left: Vec<String>,
     pub right: Vec<String>,
@@ -67,8 +85,12 @@ impl Default for DiffView {
         Self {
             script: String::new(),
             name: String::new(),
+            print_name: String::new(),
             custom: false,
             error: None,
+            rev: 0,
+            hint: String::new(),
+            hint_at: None,
             left: Vec::new(),
             right: Vec::new(),
             left_chg: Vec::new(),
@@ -87,10 +109,16 @@ impl Default for DiffView {
 }
 
 impl DiffView {
-    /// 搜索框内容变了就重算命中（每帧在 poll 里调用；没变直接返回）
-    pub fn sync_search(&mut self) {
+    /// 在窗口里闪一条操作提示（复制成功等），超时由 [`diff_window_poll`] 清掉
+    pub fn flash_hint(&mut self, text: &str) {
+        self.hint = text.to_owned();
+        self.hint_at = Some(Instant::now());
+    }
+
+    /// 搜索框内容变了就重算命中（每帧在窗口 poll 里调用；没变返回 false）
+    pub fn sync_search(&mut self) -> bool {
         if self.query.text == self.synced_query {
-            return;
+            return false;
         }
         self.synced_query = self.query.text.clone();
         self.left_spans = vec![Vec::new(); self.left.len()];
@@ -99,7 +127,7 @@ impl DiffView {
         let q = self.query.text.trim().to_ascii_lowercase();
         if q.is_empty() {
             self.hit_cur = 0;
-            return;
+            return true;
         }
         let mut next = 0usize;
         for side_right in [false, true] {
@@ -129,6 +157,7 @@ impl DiffView {
         if self.hit_cur >= next {
             self.hit_cur = 0;
         }
+        true
     }
 
     pub fn hit_total(&self) -> usize {
@@ -149,7 +178,7 @@ impl DiffView {
 
     pub fn clear_search(&mut self) {
         self.query = rune::TextEdit::new("");
-        self.sync_search();
+        let _ = self.sync_search();
     }
 }
 
@@ -209,41 +238,116 @@ pub fn ensure_report(s: &mut App) {
     s.audition.stop();
 }
 
-/// 打开脚本比对浮层：读原版 + MOD 两边脚本原文
-pub fn open_diff(s: &mut App, script: &str, name: &str) {
+static DIFF_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_rev() -> u64 {
+    DIFF_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn diff_window_title(v: &DiffView) -> String {
+    let name = v.name.trim();
+    if name.is_empty() {
+        "脚本比对".to_owned()
+    } else {
+        format!("脚本比对 · {name}")
+    }
+}
+
+/// 用一对脚本文本构建比对视图（LCS 差异 + 差异块 + 初始状态）
+fn build_view(
+    script: &str,
+    name: &str,
+    print_name: &str,
+    vanilla: Option<&str>,
+    current: Option<&str>,
+    custom: bool,
+) -> DiffView {
+    let mut view = DiffView {
+        rev: next_rev(),
+        script: script.to_owned(),
+        name: name.to_owned(),
+        print_name: print_name.to_owned(),
+        custom,
+        ..DiffView::default()
+    };
+    let left: Vec<String> = vanilla
+        .map(|t| t.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let right: Vec<String> = current
+        .map(|t| t.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let (lchg, rchg, changes, hunks) = line_diff(&left, &right);
+    view.left = left;
+    view.right = right;
+    view.left_chg = lchg;
+    view.right_chg = rchg;
+    view.changes = changes;
+    view.hunks = hunks;
+    view.cur = 0;
+    view
+}
+
+/// 打开脚本比对窗口：读原版 + MOD 两边脚本原文。
+/// 窗口已开时复用同一个窗口（换内容 + 标题 + 置前），与主线 `script_diff::open` 一致。
+pub fn open_diff(s: &mut App, tx: &mut Tx, script: &str, name: &str) {
     let Some(idx) = s.selected else { return };
     let Some(m) = s.mods.get(idx) else { return };
     let key = m.key.clone();
     let root = s.active_lib_root();
-    let mut view = DiffView::default();
-    view.script = script.to_owned();
-    view.name = name.to_owned();
-    match weapons::script_pair(&root, &key, script) {
-        Ok(pair) => {
-            view.name = pair.name;
-            view.custom = pair.custom;
-            let left: Vec<String> = pair
-                .vanilla
-                .as_deref()
-                .map(|t| t.lines().map(str::to_owned).collect())
-                .unwrap_or_default();
-            let right: Vec<String> = pair
-                .current
-                .as_deref()
-                .map(|t| t.lines().map(str::to_owned).collect())
-                .unwrap_or_default();
-            let (lchg, rchg, changes, hunks) = line_diff(&left, &right);
-            view.left = left;
-            view.right = right;
-            view.left_chg = lchg;
-            view.right_chg = rchg;
-            view.changes = changes;
-            view.hunks = hunks;
-            view.cur = 0;
-        }
-        Err(e) => view.error = Some(e.to_string()),
-    }
+    let view = match weapons::script_pair(&root, &key, script) {
+        Ok(pair) => build_view(
+            &pair.script,
+            &pair.name,
+            &pair.print_name,
+            pair.vanilla.as_deref(),
+            pair.current.as_deref(),
+            pair.custom,
+        ),
+        Err(e) => DiffView {
+            rev: next_rev(),
+            script: script.to_owned(),
+            name: name.to_owned(),
+            error: Some(e.to_string()),
+            ..DiffView::default()
+        },
+    };
+    present_diff(s, tx, view);
+}
+
+/// 把比对内容送进独立窗口：首次创建，之后复用并聚焦。
+pub fn present_diff(s: &mut App, tx: &mut Tx, view: DiffView) {
+    let title = diff_window_title(&view);
+    let rev = view.rev;
     s.qc_diff = Some(view);
+    // 新内容：清掉窗口里的旧选区，等新布局出来后滚到第一处差异
+    s.diff_seen_rev = 0;
+    s.diff_scroll_pending = Some((rev, 3));
+    if s.diff_win_open {
+        // 已开：窗口自己的 poll 会把标题换掉，这里先聚焦
+        tx.focus_window(DIFF_WIN_KEY);
+        return;
+    }
+    s.diff_win_open = true;
+    s.diff_win_title = title.clone();
+    tx.open_shared_window(
+        rune::SharedWindowSpec::new(DIFF_WIN_KEY, title, (DIFF_WIN_W, DIFF_WIN_H), diff_window_view)
+            .min_size(DIFF_WIN_MIN)
+            .poll(diff_window_poll)
+            .on_close(|s: &mut App, _tx| {
+                s.diff_win_open = false;
+                s.qc_diff = None;
+                s.diff_win_title.clear();
+                s.diff_scroll_pending = None;
+                s.diff_seen_rev = 0;
+            })
+            .on_open_failed(|s: &mut App, reason: &str, _tx| {
+                s.diff_win_open = false;
+                s.qc_diff = None;
+                s.diff_win_title.clear();
+                s.diff_scroll_pending = None;
+                s.toast_err(format!("无法打开脚本比对窗口：{reason}"));
+            }),
+    );
 }
 
 /// 逐行 LCS 差异：返回（左侧逐行差异、右侧逐行差异、右侧差异行下标、差异块列表）。
@@ -1016,7 +1120,7 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
                     .border(1.0, tok::border_strong())
                     .cursor(rune::Cursor::Pointer)
                     .label(format!("脚本比对 · {script}"))
-                    .on_press(move |s: &mut App, _tx: &mut Tx| open_diff(s, &script, &name))
+                    .on_press(move |s: &mut App, tx: &mut Tx| open_diff(s, tx, &script, &name))
                     .child(icon(&COPY, 11.0).color(tok::text2()))
                     .child(text("脚本比对".to_owned()).font(TextStyle::new(11.0, 550.0)).color(tok::text())),
             ),
@@ -1120,10 +1224,92 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
     }
     body
 }
+/* ------------------------------------------------------------------ */
+/* 脚本比对独立窗口                                                    */
+/* ------------------------------------------------------------------ */
 
-/* ------------------------------------------------------------------ */
-/* 脚本比对浮层                                                        */
-/* ------------------------------------------------------------------ */
+/// 窗口 poll：同步搜索命中、标题、提示语超时、换内容后清选区并滚到第一处差异。
+/// 返回 true 让共享同一 App 的窗口重建界面。
+fn diff_window_poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
+    let mut dirty = false;
+    if let Some(v) = s.qc_diff.as_ref() {
+        let want = diff_window_title(v);
+        if s.diff_win_title != want {
+            s.diff_win_title = want.clone();
+            tx.set_title(want);
+        }
+    }
+    if let Some(v) = s.qc_diff.as_mut() {
+        if v.sync_search() {
+            dirty = true;
+        }
+        if let Some(at) = v.hint_at {
+            if at.elapsed() >= Duration::from_millis(HINT_MS) {
+                v.hint_at = None;
+                v.hint.clear();
+                dirty = true;
+            } else {
+                tx.wake_after(Duration::from_millis(240));
+            }
+        }
+        if s.diff_seen_rev != v.rev {
+            s.diff_seen_rev = v.rev;
+            tx.clear_text_selection();
+            s.diff_scroll_pending = Some((v.rev, 3));
+            dirty = true;
+        }
+    }
+    if let Some((rev, left)) = s.diff_scroll_pending {
+        let keys = s
+            .qc_diff
+            .as_ref()
+            .filter(|v| v.rev == rev)
+            .and_then(|v| v.hunks.first())
+            .map(hunk_keys)
+            .unwrap_or_default();
+        if !keys.is_empty() {
+            for key in &keys {
+                tx.scroll_into_view(key);
+            }
+        }
+        s.diff_scroll_pending = if !keys.is_empty() && left > 1 {
+            Some((rev, left - 1))
+        } else {
+            None
+        };
+        if s.diff_scroll_pending.is_some() {
+            tx.wake_after(Duration::from_millis(60));
+        }
+    }
+    dirty
+}
+
+/// 脚本正文的右键菜单：对齐主线（全选 Ctrl+A / 复制 Ctrl+C，没有选区时复制置灰）。
+/// 「复制」沿用 Rune 内置的 `"copy"` 项（剪贴板由运行时写入）。
+fn diff_menu_build(
+    _s: &App,
+    ctx: &rune::SelectionMenuContext,
+    _builtin: rune::PopupMenu,
+) -> rune::PopupMenu {
+    rune::PopupMenu::new()
+        .item(rune::PopupItem::new("sd-select-all", "全选").shortcut_hint("Ctrl+A"))
+        .item(
+            rune::PopupItem::new("copy", "复制")
+                .enabled(!ctx.text().is_empty())
+                .shortcut_hint("Ctrl+C"),
+        )
+}
+
+/// 右键点了「全选」：只选右键所在那一栏（左栏 / 右栏各是一个 selection_group）
+fn diff_menu_pick(_s: &mut App, id: &str, ctx: &rune::SelectionMenuContext, tx: &mut Tx) {
+    if id == "sd-select-all" {
+        let left = ctx
+            .target_key()
+            .map(|k| k.starts_with("diff-left"))
+            .unwrap_or(false);
+        tx.select_all_text(if left { "diff-left-group" } else { "diff-right-group" });
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn diff_column_line(
@@ -1134,6 +1320,8 @@ fn diff_column_line(
     in_cur_hunk: bool,
     hits: &[HitRange],
     hit_cur: usize,
+    rev: u64,
+    sel_color: Color,
 ) -> El {
     let bg = if changed {
         if side_right {
@@ -1168,10 +1356,26 @@ fn diff_column_line(
     );
     let comment = line.trim_start().starts_with("//");
     let color = if comment { tok::text3() } else { tok::text() };
+    // 正文是可选中文本：占满行内剩余宽度（空白处也能起拖 / 右键），
+    // 行号不可选所以复制不会带上行号；左栏与右栏各是一个 selection_group，
+    // 拖到另一栏不会串选（对应主线 ScriptDiff.vue 的 dragLock 锁栏）。
+    let code_key = if side_right {
+        format!("diff-right-code-{rev}-{idx}")
+    } else {
+        format!("diff-left-code-{rev}-{idx}")
+    };
     let mut t = text(line.to_owned())
-        .font(TextStyle::new(11.0, 400.0).mono())
+        .key(code_key)
+        .font(TextStyle::new(11.0, 400.0).mono().lh(18.0))
         .color(color)
-        .wrap();
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(18.0)
+        .wrap()
+        .selectable(true)
+        // 在已有选区里按下并拖动时，重新开始拉选（浏览器行为），而不是拖走选中的文字
+        .drag_selection(false)
+        .selection_color(sel_color);
     if !hits.is_empty() {
         let mut spans = Vec::with_capacity(hits.len());
         for h in hits {
@@ -1192,6 +1396,7 @@ fn diff_column_line(
     r.child(t)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_column(
     lines: &[String],
     chg: &[bool],
@@ -1199,15 +1404,25 @@ fn diff_column(
     hunk_range: Option<(usize, usize)>,
     right: bool,
     hit_cur: usize,
+    rev: u64,
+    sel_color: Color,
 ) -> El {
-    let mut column = col().w_full().gap(0.0);
+    let mut column = col()
+        .key(if right { "diff-right-group" } else { "diff-left-group" })
+        .w_full()
+        .gap(0.0)
+        .selection_group(true)
+        .trailing_space_on_double_click(false)
+        .selection_menu::<App>(diff_menu_build, diff_menu_pick);
     for (i, line) in lines.iter().enumerate() {
         let changed = *chg.get(i).unwrap_or(&false);
         let in_hunk = hunk_range
             .map(|(s, e)| i >= s && i <= e)
             .unwrap_or(false);
         let hits: &[HitRange] = spans.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
-        column = column.child(diff_column_line(line, i, changed, right, in_hunk, hits, hit_cur));
+        column = column.child(diff_column_line(
+            line, i, changed, right, in_hunk, hits, hit_cur, rev, sel_color,
+        ));
     }
     column
 }
@@ -1219,122 +1434,200 @@ fn step_hit_ui(s: &mut App, delta: i32, tx: &mut Tx) {
     }
 }
 
-/// 脚本比对浮层：左原版、右 MOD，差异行底色高亮，支持上一处 / 下一处差异块跳转、
-/// 全文搜索（命中高亮 + 计数 + Enter / Shift+Enter + 清空）、复制原版 / MOD 整栏
-pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
-    let view = s.qc_diff.as_ref()?;
+/// 脚本比对窗口视图：左原版、右 MOD，差异行底色高亮；独立原生窗口（可拖到副屏并排看），
+/// 支持上一处 / 下一处差异块跳转、全文搜索（命中高亮 + 计数 + Enter / Shift+Enter + 清空）、
+/// 复制原版 / MOD 整栏，以及正文鼠标拉选 + Ctrl+C / Ctrl+A / 右键全选复制。
+pub fn diff_window_view(s: &App, _cx: &mut Cx<App>) -> El {
+    let k = &s.kit;
+    let t = theme::cur();
+    let sel_color = tok::accent().alpha(0.32);
+    let root = col()
+        .key("script-diff-win")
+        .w_full()
+        .h_full()
+        .fill(t.bg)
+        .gradient(t.bg_top, t.bg_bottom)
+        .gap(0.0);
+    let Some(view) = s.qc_diff.as_ref() else {
+        return root.child(
+            col().w_full().grow(1.0).center().child(
+                text("没有指定的比对目标。".to_owned())
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(tok::text3()),
+            ),
+        );
+    };
     let hunk_total = view.hunks.len();
-    let cur_hunk = view.hunks.get(view.cur.min(hunk_total.saturating_sub(1))).copied();
+    let cur_hunk = view
+        .hunks
+        .get(view.cur.min(hunk_total.saturating_sub(1)))
+        .copied();
     let hit_total = view.hit_total();
     let cur_hit = view.hit_cur;
+    let added = view.right_chg.iter().filter(|c| **c).count();
+    let removed = view.left_chg.iter().filter(|c| **c).count();
+
+    /* ---- 标题行 ---- */
+    let mut title_left = row()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            text(format!("脚本比对 · {}", view.name))
+                .font(TextStyle::new(14.5, 650.0))
+                .color(tok::text()),
+        );
+    if !view.print_name.is_empty() && view.print_name != view.name {
+        title_left = title_left.child(
+            text(view.print_name.clone())
+                .font(TextStyle::new(11.0, 500.0).mono())
+                .color(tok::text3()),
+        );
+    }
+    title_left = title_left.child(
+        text(view.script.clone())
+            .font(TextStyle::new(10.5, 400.0).mono())
+            .color(tok::text3()),
+    );
+    let mut title_right = row().gap(8.0).center_y();
+    if !view.custom && view.error.is_none() && !view.changes.is_empty() {
+        title_right = title_right
+            .child(
+                text("差异".to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tok::text3()),
+            )
+            .child(
+                text(view.changes.len().to_string())
+                    .font(TextStyle::new(12.0, 650.0).mono())
+                    .color(tok::text()),
+            )
+            .child(
+                text(format!("+{added}"))
+                    .font(TextStyle::new(10.5, 600.0).mono())
+                    .color(tok::ok_text()),
+            )
+            .child(
+                text(format!("-{removed}"))
+                    .font(TextStyle::new(10.5, 600.0).mono())
+                    .color(tok::danger_text()),
+            );
+    }
+    if !view.hint.is_empty() {
+        title_right = title_right.child(
+            text(view.hint.clone())
+                .font(TextStyle::new(11.0, 550.0))
+                .color(tok::ok_text()),
+        );
+    }
+    let summary = if view.custom {
+        "MOD 新增的脚本，原版没有同名文件".to_owned()
+    } else if view.error.is_some() {
+        "读取脚本失败".to_owned()
+    } else if view.changes.is_empty() {
+        "两边内容一致，没有差异".to_owned()
+    } else {
+        format!(
+            "共 {} 行差异 · {} 处差异块（左侧原版 · 右侧 MOD，差异行淡红 / 淡绿底）",
+            view.changes.len(),
+            hunk_total
+        )
+    };
     let title_row = row()
         .w_full()
         .px(20.0)
         .py(11.0)
+        .gap(12.0)
         .center_y()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], tok::border())
         .child(
             col()
-                .gap(2.0)
+                .gap(3.0)
                 .min_w(0.0)
                 .grow(1.0)
+                .child(title_left)
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(format!("脚本比对 · {}", view.name))
-                                .font(TextStyle::new(14.0, 650.0))
-                                .color(tok::text()),
-                        )
-                        .child(
-                            text(view.script.clone())
-                                .font(TextStyle::new(10.5, 400.0).mono())
-                                .color(tok::text3()),
-                        ),
-                )
+                    text(summary)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(tok::text3()),
+                ),
+        )
+        .child(title_right);
+
+    /* ---- 工具栏（第二行）：上一处 / 位置 / 下一处 + 搜索 + 复制整栏 ---- */
+    let mut tools = row()
+        .gap(7.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            row()
+                .h(26.0)
+                .px(9.0)
+                .center_y()
+                .radius(6.0)
+                .fill(tok::fill())
+                .border(1.0, tok::border_strong())
+                .cursor(if hunk_total == 0 {
+                    rune::Cursor::Default
+                } else {
+                    rune::Cursor::Pointer
+                })
+                .label("上一处差异".to_owned())
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    if let Some(v) = s.qc_diff.as_mut() {
+                        let keys = step_hunk(v, -1);
+                        for key in &keys {
+                            tx.scroll_into_view(key);
+                        }
+                    }
+                })
+                .child(icon(&CHEVRON_LEFT, 11.0).color(tok::text2()))
                 .child(
-                    text(if view.custom {
-                        "MOD 新增的脚本，原版没有同名文件".to_owned()
-                    } else if view.changes.is_empty() {
-                        "两边内容一致，没有差异".to_owned()
-                    } else {
-                        format!(
-                            "共 {} 行差异 · {} 处差异块（左侧原版 · 右侧 MOD，差异行淡红 / 淡绿底）",
-                            view.changes.len(),
-                            hunk_total
-                        )
-                    })
-                    .font(TextStyle::new(11.0, 400.0))
-                    .color(tok::text3()),
+                    text("上一处差异".to_owned())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tok::text()),
                 ),
         )
         .child(
+            text(if hunk_total == 0 {
+                "无差异".to_owned()
+            } else {
+                format!("第 {} / {} 处", view.cur.min(hunk_total - 1) + 1, hunk_total)
+            })
+            .font(TextStyle::new(10.5, 500.0).mono())
+            .color(tok::text3()),
+        )
+        .child(
             row()
-                .size(26.0, 26.0)
-                .center()
+                .h(26.0)
+                .px(9.0)
+                .center_y()
                 .radius(6.0)
-                .hover_fill(tok::hover_strong())
-                .cursor(rune::Cursor::Pointer)
-                .label("关闭脚本比对".to_owned())
-                .on_press(|s: &mut App, _tx: &mut Tx| s.qc_diff = None)
-                .child(icon(&X, 14.0).color(tok::text2())),
-        );
-
-    // 工具栏（第二行）：上一处 / 位置 / 下一处 + 搜索 + 复制整栏
-    let mut tools = row().gap(7.0).center_y().flex_wrap().child(
-        row()
-            .h(26.0)
-            .px(9.0)
-            .center_y()
-            .radius(6.0)
-            .fill(tok::fill())
-            .border(1.0, tok::border_strong())
-            .cursor(if hunk_total == 0 { rune::Cursor::Default } else { rune::Cursor::Pointer })
-            .label("上一处差异".to_owned())
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                if let Some(v) = s.qc_diff.as_mut() {
-                    let keys = step_hunk(v, -1);
-                    for key in &keys {
-                        tx.scroll_into_view(key);
+                .fill(tok::fill())
+                .border(1.0, tok::border_strong())
+                .cursor(if hunk_total == 0 {
+                    rune::Cursor::Default
+                } else {
+                    rune::Cursor::Pointer
+                })
+                .label("下一处差异".to_owned())
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    if let Some(v) = s.qc_diff.as_mut() {
+                        let keys = step_hunk(v, 1);
+                        for key in &keys {
+                            tx.scroll_into_view(key);
+                        }
                     }
-                }
-            })
-            .child(icon(&CHEVRON_LEFT, 11.0).color(tok::text2()))
-            .child(text("上一处差异".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
-    )
-    .child(
-        text(if hunk_total == 0 {
-            "无差异".to_owned()
-        } else {
-            format!("第 {} / {} 处", view.cur.min(hunk_total - 1) + 1, hunk_total)
-        })
-        .font(TextStyle::new(10.5, 500.0).mono())
-        .color(tok::text3()),
-    )
-    .child(
-        row()
-            .h(26.0)
-            .px(9.0)
-            .center_y()
-            .radius(6.0)
-            .fill(tok::fill())
-            .border(1.0, tok::border_strong())
-            .cursor(if hunk_total == 0 { rune::Cursor::Default } else { rune::Cursor::Pointer })
-            .label("下一处差异".to_owned())
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                if let Some(v) = s.qc_diff.as_mut() {
-                    let keys = step_hunk(v, 1);
-                    for key in &keys {
-                        tx.scroll_into_view(key);
-                    }
-                }
-            })
-            .child(text("下一处差异".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text()))
-            .child(icon(&CHEVRON_RIGHT, 11.0).color(tok::text2())),
-    )
-    .child(row().grow(1.0));
+                })
+                .child(
+                    text("下一处差异".to_owned())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tok::text()),
+                )
+                .child(icon(&CHEVRON_RIGHT, 11.0).color(tok::text2())),
+        )
+        .child(row().grow(1.0));
 
     // 搜索框：Enter 下一命中 / Shift+Enter 上一命中 / Esc 清空
     let search = rune_kit::TextInput::new(&view.query)
@@ -1369,9 +1662,13 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
         );
     } else {
         tools = tools.child(
-            text(format!("命中 {} / {}", cur_hit.min(hit_total - 1) + 1, hit_total))
-                .font(TextStyle::new(10.5, 500.0).mono())
-                .color(tok::text2()),
+            text(format!(
+                "命中 {} / {}",
+                cur_hit.min(hit_total - 1) + 1,
+                hit_total
+            ))
+            .font(TextStyle::new(10.5, 500.0).mono())
+            .color(tok::text2()),
         );
     }
     tools = tools
@@ -1383,7 +1680,11 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                 .radius(6.0)
                 .fill(tok::fill())
                 .border(1.0, tok::border_strong())
-                .cursor(if hit_total == 0 { rune::Cursor::Default } else { rune::Cursor::Pointer })
+                .cursor(if hit_total == 0 {
+                    rune::Cursor::Default
+                } else {
+                    rune::Cursor::Pointer
+                })
                 .label("上一个匹配（Shift+Enter）".to_owned())
                 .on_press(|s: &mut App, tx: &mut Tx| step_hit_ui(s, -1, tx))
                 .child(icon(&CHEVRON_LEFT, 11.0).color(tok::text2())),
@@ -1396,7 +1697,11 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                 .radius(6.0)
                 .fill(tok::fill())
                 .border(1.0, tok::border_strong())
-                .cursor(if hit_total == 0 { rune::Cursor::Default } else { rune::Cursor::Pointer })
+                .cursor(if hit_total == 0 {
+                    rune::Cursor::Default
+                } else {
+                    rune::Cursor::Pointer
+                })
                 .label("下一个匹配（Enter）".to_owned())
                 .on_press(|s: &mut App, tx: &mut Tx| step_hit_ui(s, 1, tx))
                 .child(icon(&CHEVRON_RIGHT, 11.0).color(tok::text2())),
@@ -1437,10 +1742,16 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                         return;
                     }
                     tx.copy(v.left.join("\n"));
-                    s.toast("已复制原版脚本原文".to_owned());
+                    if let Some(v) = s.qc_diff.as_mut() {
+                        v.flash_hint("已复制原版脚本原文");
+                    }
                 })
                 .child(icon(&COPY, 11.0).color(tok::text2()))
-                .child(text("复制原版".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
+                .child(
+                    text("复制原版".to_owned())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tok::text()),
+                ),
         )
         .child(
             row()
@@ -1459,20 +1770,28 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                         return;
                     }
                     tx.copy(v.right.join("\n"));
-                    s.toast("已复制 MOD 脚本原文".to_owned());
+                    if let Some(v) = s.qc_diff.as_mut() {
+                        v.flash_hint("已复制 MOD 脚本原文");
+                    }
                 })
                 .child(icon(&COPY, 11.0).color(tok::text2()))
-                .child(text("复制 MOD".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
+                .child(
+                    text("复制 MOD".to_owned())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tok::text()),
+                ),
         );
     let tools_row = row()
         .w_full()
         .px(20.0)
         .py(8.0)
+        .gap(0.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], tok::border())
         .child(tools);
     let header = col().w_full().child(title_row).child(tools_row);
 
+    /* ---- 正文：左右两栏 ---- */
     let content = if let Some(err) = &view.error {
         col().w_full().grow(1.0).center().child(
             text(err.clone())
@@ -1483,8 +1802,6 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
         // 当前差异块在左右两栏各自的行范围
         let left_range = cur_hunk.and_then(|h| {
             let s = h.0?;
-            // 块持续到该栏下一块差异之前；只高亮本栏连续差异行
-            let _ = s;
             let e = view
                 .left_chg
                 .iter()
@@ -1516,6 +1833,8 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
             left_range,
             false,
             cur_hit,
+            view.rev,
+            sel_color,
         );
         let right = diff_column(
             &view.right,
@@ -1524,9 +1843,13 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
             right_range,
             true,
             cur_hit,
+            view.rev,
+            sel_color,
         );
         row()
             .w_full()
+            .grow(1.0)
+            .min_h(0.0)
             .gap(0.0)
             .child(
                 col()
@@ -1534,10 +1857,15 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                     .min_w(0.0)
                     .gap(4.0)
                     .px(10.0)
+                    .pt(8.0)
                     .child(
-                        text(if view.left.is_empty() { "原版：没有同名脚本".to_owned() } else { "原版脚本".to_owned() })
-                            .font(TextStyle::new(11.0, 600.0))
-                            .color(tok::text2()),
+                        text(if view.left.is_empty() {
+                            "原版：没有同名脚本".to_owned()
+                        } else {
+                            "原版脚本".to_owned()
+                        })
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(tok::text2()),
                     )
                     .child(
                         col()
@@ -1555,6 +1883,7 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                     .min_w(0.0)
                     .gap(4.0)
                     .px(10.0)
+                    .pt(8.0)
                     .border_sides([0.0, 0.0, 0.0, 1.0], tok::border())
                     .child(
                         text("MOD 脚本".to_owned())
@@ -1572,39 +1901,6 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                     ),
             )
     };
-    let dialog = col()
-        .key("script-diff")
-        .w(1120.0)
-        .max_w((s.win_w as f32 - 40.0).max(420.0))
-        .h(680.0)
-        .max_h((s.win_h as f32 - 40.0).max(360.0))
-        .radius(14.0)
-        .fill(tok::panel())
-        .border(1.0, tok::border_strong())
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 24.0,
-            blur: 64.0,
-            spread: 0.0,
-            color: tok::shadow().alpha(0.3),
-            inset: false,
-        })
-        .modal::<App>(true, |s: &mut App| s.qc_diff = None)
-        .on_escape(|s: &mut App, _tx: &mut Tx| s.qc_diff = None)
-        .child(header)
-        .child(content.grow(1.0).min_h(0.0));
-    Some(
-        el()
-            .key("diff-overlay")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(tok::overlay())
-            .backdrop_blur(3.0)
-            .center()
-            .child(dialog),
-    )
-}
 
-#[allow(dead_code)]
-fn _keep_hex() -> Color {
-    hex("#000000").unwrap_or(Color::TRANSPARENT)
+    root.child(header).child(content)
 }
