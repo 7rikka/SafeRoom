@@ -6,6 +6,7 @@ import { useToast } from "./composables/useToast";
 import { initAccent } from "./composables/useAccent";
 import { initMotion } from "./composables/useMotion";
 import { initPrefs } from "./composables/usePrefs";
+import { initFont } from "./composables/useFont";
 import { initTheme } from "./composables/useTheme";
 import "./styles/global.css";
 // 切页动画：五套效果 + 用户可调的时长/曲线。放全局是因为设置页的预览要复用同一套规则
@@ -57,10 +58,11 @@ function blockF5Refresh(): void {
   );
 }
 
-// 先把持久化的明暗 / 配色 / 字号 / 动效开关写进 <html>，再挂载，避免首帧跳变
+// 先把持久化的明暗 / 配色 / 字号 / 字体 / 动效开关写进 <html>，再挂载，避免首帧跳变
 initTheme();
 initAccent();
 initPrefs();
+void initFont();
 initMotion();
 blockNativeContextMenu();
 blockF5Refresh();

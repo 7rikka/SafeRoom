@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { IS_TAURI, api, onMetaNormalize, pickDirectory, toMessage } from "@/api";
 import AccentPicker from "@/components/AccentPicker.vue";
 import ConfigBundleDialog from "@/components/ConfigBundleDialog.vue";
+import FontPicker from "@/components/FontPicker.vue";
 import Icon from "@/components/Icon.vue";
 import MigrateLibraryDialog from "@/components/MigrateLibraryDialog.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
@@ -2281,6 +2282,16 @@ async function onSyncToSteam() {
             </p>
             <p v-else class="note">
               只换主色和背景光斑，玻璃质感、圆角、阴影都不动；切到深色会自动换成更亮的一档。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">字体</label>
+            <FontPicker />
+            <p class="note">
+              选系统已安装的字体，或导入外部字体文件（ttf / otf / woff / woff2，会复制进配置目录的
+              <code class="mono">fonts</code> 文件夹，原文件不动）。列表里每一项都按自己的字体预览，点一下立刻生效；
+              等宽字体（代码、路径）不受影响。
             </p>
           </div>
 

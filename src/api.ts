@@ -16,6 +16,7 @@ import type {
   ConfigBundleFile,
   ConfigBundleImport,
   ConfigBundleInspect,
+  CustomFont,
   NetCost,
   NetStats,
   ConflictJobState,
@@ -1313,6 +1314,27 @@ export const api = {
    */
   readFileBytes: (path: string) =>
     call<ArrayBuffer>("read_file_bytes", { path }, async () => new ArrayBuffer(0)),
+
+  /* ---- 界面字体（列表 / 导入 / 移除；应用字体在 composables/useFont.ts） ---- */
+
+  /**
+   * 系统已安装的字体族名（Windows 下走 DirectWrite，本地化中文名优先）。
+   * 在设置页外观区块里选字体用。
+   */
+  listSystemFonts: () => call<string[]>("fonts_list_system", undefined, async () => []),
+
+  /** 已导入的外部字体文件（配置目录 fonts/ 下，拷进来的那一份） */
+  listCustomFonts: () => call<CustomFont[]>("fonts_list_custom", undefined, async () => []),
+
+  /** 导入一份外部字体文件（ttf / otf / woff / woff2），存进配置目录 fonts/ */
+  importCustomFont: (path: string) =>
+    call<CustomFont>("fonts_import", { path }, async () => {
+      throw new Error("浏览器预览模式下不能导入字体文件");
+    }),
+
+  /** 移除一份已导入的字体（只删 fonts/ 里那份拷贝） */
+  removeCustomFont: (file: string) =>
+    call<void>("fonts_remove", { file }, async () => {}),
 
   openUrl: (url: string) =>
     call<void>("url_open", { url }, async () => {

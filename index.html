@@ -41,6 +41,21 @@
         document.documentElement.style.colorScheme = theme;
         document.documentElement.style.zoom = zoom[font];
 
+        // 字体：系统字体能赶在首帧前写进 --font；导入的外部字体文件要异步读，交给 useFont
+        try {
+          var fc = JSON.parse(localStorage.getItem("l4d2.font") || "null");
+          if (fc && fc.kind === "system" && typeof fc.family === "string" && fc.family) {
+            document.documentElement.style.setProperty(
+              "--font",
+              '"' +
+                fc.family.replace(/["\\\r\n]/g, "") +
+                '", "Segoe UI Variable Display", "Segoe UI", -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif',
+            );
+          }
+        } catch (e) {
+          /* 存储不可用时用默认字体 */
+        }
+
         // 自定义配色：两个端点要赶在首帧之前写进去，否则会先闪一下默认紫。
         // 作用域跟 useAccent 注入的那段一致——内联变量权重最高，会连留白的
         // 砖红一起改掉，所以不能用 el.style.setProperty。

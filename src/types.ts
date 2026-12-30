@@ -2929,3 +2929,12 @@ export interface SmxAnalysis {
   pseudoSource: string;
   stats: SmxStats;
 }
+
+/** 已导入的外部字体文件（存在配置目录的 fonts/ 下） */
+export interface CustomFont {
+  /** fonts/ 里的文件名，前端存这个当唯一键 */
+  file: string;
+  /** 展示名：文件主名 */
+  label: string;
+  size: number;
+}

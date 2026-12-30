@@ -3,6 +3,7 @@ import { onMounted, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import type { IconName } from "@/components/icon-paths";
 import { IS_TAURI } from "@/api";
+import { applyFont } from "@/composables/useFont";
 
 /**
  * 桌面右下角提醒窗口的内容。
@@ -73,6 +74,8 @@ function syncTheme() {
   } catch {
     /* 存储不可用时保持现状 */
   }
+  // 字体切换后这里也要跟上：提醒卡和主界面是两套页面，不重读就用不上新字体
+  void applyFont();
   syncCustomAccent();
 }
 

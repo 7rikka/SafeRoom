@@ -129,6 +129,8 @@ windows = { version = "0.62", features = [
   "Win32_System_Threading",
   # 自绘窗口仍被 DWM 描 1px 边框：拿 DwmSetWindowAttribute 把它关掉
   "Win32_Graphics_Dwm",
+  # 设置里列出系统已安装字体族：DirectWrite 拿到的才是能直接给 CSS 用的族名
+  "Win32_Graphics_DirectWrite",
   "Foundation",
   "Foundation_Collections",
   # 「按流量计费」标记就在这套接口里

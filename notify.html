@@ -23,6 +23,21 @@
         root.dataset.theme = theme;
         root.dataset.accent = accent;
         root.style.colorScheme = theme;
+
+        // 字体：系统字体在这里先套上；导入的外部字体文件由 useFont 异步注册
+        try {
+          var fc = JSON.parse(localStorage.getItem("l4d2.font") || "null");
+          if (fc && fc.kind === "system" && typeof fc.family === "string" && fc.family) {
+            root.style.setProperty(
+              "--font",
+              '"' +
+                fc.family.replace(/["\\\r\n]/g, "") +
+                '", "Segoe UI Variable Display", "Segoe UI", -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif',
+            );
+          }
+        } catch (e) {
+          /* 存储不可用时用默认字体 */
+        }
       })();
     </script>
   </head>
