@@ -36,3 +36,51 @@ pub async fn weapon_sound(
     .await
     .map_err(|e| AppError::other(format!("读取试听音频异常: {e}")))?
 }
+
+/// 读取原版 + MOD 的脚本原文，供脚本比对窗口做行级差异展示。
+#[tauri::command]
+pub async fn weapon_script_pair(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+    script: String,
+) -> AppResult<crate::weapons::ScriptPair> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        crate::weapons::script_pair(&ctx.mods_dir, &file_name, &script)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("脚本比对读取异常: {e}")))?
+}
+
+/// 打开脚本比对窗口；已存在时复用并刷新内容。
+///
+/// 必须是 async：窗口创建需要主线程继续泵消息，同步命令里 `build()` 会把窗口
+/// 卡死在 about:blank（同调试窗口）。
+#[tauri::command]
+pub async fn open_script_diff(
+    app: AppHandle,
+    library_id: Option<String>,
+    file_name: String,
+    script: String,
+    name: String,
+) -> AppResult<()> {
+    let handle = app.clone();
+    let target = crate::script_diff::DiffTarget {
+        library_id,
+        file_name,
+        script,
+        name,
+    };
+    tauri::async_runtime::spawn_blocking(move || crate::script_diff::open(&handle, target))
+        .await
+        .map_err(|e| AppError::other(format!("打开脚本比对窗口异常: {e}")))?
+        .map_err(AppError::other)
+}
+
+/// 脚本比对窗口挂载时来拿当前目标。
+#[tauri::command]
+pub fn script_diff_current() -> Option<crate::script_diff::DiffTarget> {
+    crate::script_diff::current()
+}

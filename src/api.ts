@@ -107,6 +107,8 @@ import type {
   SteamSubscriptions,
   AccelStatus,
   WeaponReport,
+  ScriptPair,
+  ScriptDiffTarget,
   ItemCatalog,
   ItemDetail,
 } from "./types";
@@ -1031,6 +1033,35 @@ export const api = {
   weaponSound: (libraryId: string | null | undefined, fileName: string, path: string) =>
     call<string>("weapon_sound", { libraryId: libraryId ?? null, fileName, path }, () =>
       mockApi.weaponSound(libraryId, fileName, path),
+    ),
+
+  /** 脚本比对窗口：读原版脚本与 MOD 包里脚本的原文 */
+  weaponScriptPair: (libraryId: string | null | undefined, fileName: string, script: string) =>
+    call<ScriptPair>(
+      "weapon_script_pair",
+      { libraryId: libraryId ?? null, fileName, script },
+      () => mockApi.weaponScriptPair(libraryId, fileName, script),
+    ),
+
+  /** 打开（或复用）脚本比对窗口 */
+  openScriptDiff: (
+    libraryId: string | null | undefined,
+    fileName: string,
+    script: string,
+    name: string,
+  ) =>
+    call<boolean>(
+      "open_script_diff",
+      { libraryId: libraryId ?? null, fileName, script, name },
+      () => mockApi.openScriptDiff(libraryId, fileName, script, name),
+    ),
+
+  /** 脚本比对窗口挂载时读取当前比对目标 */
+  scriptDiffCurrent: () =>
+    call<ScriptDiffTarget | null>(
+      "script_diff_current",
+      undefined,
+      () => mockApi.scriptDiffCurrent(),
     ),
 
   renameMod: (libraryId: string, fileName: string, title: string | null) =>

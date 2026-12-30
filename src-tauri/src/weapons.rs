@@ -154,6 +154,24 @@ pub struct FireAction {
     pub at: f32,
 }
 
+/// 脚本比对窗口要的两边原文：官方同路径脚本 vs MOD 包里的脚本。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptPair {
+    /// 规范化后的包内脚本路径
+    pub script: String,
+    /// 脚本中文名（按 MOD 脚本解析，取不到退回英文名 / 文件名）
+    pub name: String,
+    /// 脚本里的 printname / DisplayName
+    pub print_name: String,
+    /// 原版脚本原文；官方没有这个脚本 / 读不到时为 None
+    pub vanilla: Option<String>,
+    /// MOD 包里的脚本原文；包里没有这个文件时为 None
+    pub current: Option<String>,
+    /// MOD 新增的官方没有的脚本
+    pub custom: bool,
+}
+
 /* ------------------------------------------------------------------ */
 /* 内部：武器脚本                                                      */
 /* ------------------------------------------------------------------ */
@@ -1352,6 +1370,65 @@ pub(crate) fn weapon_display_name(ws: &WeaponScript) -> String {
         return pn;
     }
     ws.stem.clone()
+}
+
+/* ------------------------------------------------------------------ */
+/* 对外：读取原版 / MOD 的脚本原文（脚本比对窗口用）                     */
+/* ------------------------------------------------------------------ */
+
+/// 读同一个武器脚本在原版和 MOD 里的原文。
+///
+/// 只读原文、不改写：保留原样的换行与缩进，交给前端按行比对，
+/// 这样差异高亮能直接对应用户看到的文本。
+pub fn script_pair(mods_dir: &Path, file_name: &str, script: &str) -> AppResult<ScriptPair> {
+    let want = crate::qc::normalize(script.trim());
+    if want.is_empty() || want.contains("..") || !is_weapon_script_path(&want) {
+        return Err(AppError::InvalidPath(script.to_string()));
+    }
+
+    let mod_path = resolve_inside(mods_dir, file_name)?;
+    let vpk = VpkArchive::open(&mod_path)?;
+    let current = vpk
+        .entries
+        .iter()
+        .find(|e| crate::qc::normalize(&e.path) == want)
+        .and_then(|e| {
+            if e.preload.len() + e.length as usize > MAX_SCRIPT {
+                return None;
+            }
+            vpk.read_entry_max(e, MAX_SCRIPT)
+                .ok()
+                .map(|d| vpk::decode_text(&d))
+        });
+
+    let base = vanilla_data();
+    let stem = stem_of(&want);
+    let vanilla = read_official_bytes(&want, MAX_SCRIPT).map(|d| vpk::decode_text(&d));
+    // 官方索引里有这个脚本、或者包里确实读到了原文，都不算自定义脚本
+    let custom = !base.weapons.contains_key(&stem) && vanilla.is_none();
+
+    // 展示名：优先按 MOD 脚本解析，MOD 里没有就退回原版脚本
+    let meta = current
+        .as_deref()
+        .and_then(|t| parse_weapon_script(&want, t))
+        .or_else(|| {
+            vanilla
+                .as_deref()
+                .and_then(|t| parse_weapon_script(&want, t))
+        });
+    let (name, print_name) = match meta {
+        Some(ws) => (weapon_display_name(&ws), ws.print_name()),
+        None => (stem.clone(), String::new()),
+    };
+
+    Ok(ScriptPair {
+        script: want,
+        name,
+        print_name,
+        vanilla,
+        current,
+        custom,
+    })
 }
 
 /* ------------------------------------------------------------------ */

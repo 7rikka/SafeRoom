@@ -41,6 +41,7 @@ mod ref_graph;
 mod one_verify;
 pub mod portable;
 mod reset;
+mod script_diff;
 mod servers;
 mod settings;
 mod sha1;
@@ -596,6 +597,9 @@ pub fn run_with(initial: Option<String>) {
             commands::mods_qc,
             commands::mod_weapons,
             commands::weapon_sound,
+            commands::weapon_script_pair,
+            commands::open_script_diff,
+            commands::script_diff_current,
             commands::item_catalog,
             commands::item_detail,
             commands::item_sound,

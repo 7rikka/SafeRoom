@@ -55,11 +55,12 @@ export default defineConfig(({ command }) => ({
     // 写 "esbuild" 会直接报 `transformWithEsbuild` 缺失。
     minify: "oxc",
     sourcemap: false,
-    // 四个入口：主界面 + 调试日志窗口 + 桌面提醒小窗 + 托盘右键菜单
+    // 五个入口：主界面 + 调试日志窗口 + 脚本比对窗口 + 桌面提醒小窗 + 托盘右键菜单
     rollupOptions: {
       input: {
         main: resolve(root, "index.html"),
         debug: resolve(root, "debug.html"),
+        diff: resolve(root, "diff.html"),
         notify: resolve(root, "notify.html"),
         tray: resolve(root, "tray.html"),
       },

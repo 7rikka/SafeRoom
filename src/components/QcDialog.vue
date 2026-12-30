@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import { api } from "@/api";
+import { api, toMessage } from "@/api";
+import { useToast } from "@/composables/useToast";
 import { applyVolume, previewGain } from "@/composables/useMediaVolume";
 import type {
   QcIssue,
@@ -768,6 +769,22 @@ async function loadWeapons() {
     weaponReport.value = null;
   } finally {
     weaponLoading.value = false;
+  }
+}
+
+const toast = useToast();
+const diffOpening = ref(false);
+
+/** 打开独立的脚本比对窗口：原版脚本 vs 当前 MOD 脚本 */
+async function openScriptDiff(info: WeaponInfo) {
+  if (diffOpening.value) return;
+  diffOpening.value = true;
+  try {
+    await api.openScriptDiff(props.libraryId ?? null, props.file, info.script, info.name);
+  } catch (e) {
+    toast.error(`打开脚本比对失败：${toMessage(e)}`);
+  } finally {
+    diffOpening.value = false;
   }
 }
 
@@ -2087,7 +2104,17 @@ onUnmounted(() => {
                   </div>
                   <div class="qc-wtags">
                     <span v-if="info.custom" class="qc-tag custom">自定义脚本</span>
-                    <span v-else-if="info.scriptChanged" class="qc-tag changed">脚本有改动</span>
+                    <button
+                      v-else-if="info.scriptChanged"
+                      type="button"
+                      class="qc-tag changed qc-tag-btn"
+                      title="打开窗口，比对原版脚本与当前 MOD 脚本的差异"
+                      :disabled="diffOpening"
+                      @click="openScriptDiff(info)"
+                    >
+                      <Icon name="code" :size="11" />
+                      脚本比对
+                    </button>
                     <span v-if="info.soundOnly" class="qc-tag sound">仅替换声音</span>
                   </div>
                 </header>
@@ -3483,6 +3510,26 @@ onUnmounted(() => {
   color: var(--warn-text);
   background: var(--warn-soft);
   border-color: transparent;
+}
+
+/* 「脚本比对」按钮：沿用改动标签的配色，但要有能点的样子 */
+.qc-tag-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.13s, background 0.13s;
+}
+
+.qc-tag-btn:hover:not(:disabled) {
+  border-color: var(--warn-line, var(--border));
+  background: color-mix(in srgb, var(--warn) 20%, transparent);
+}
+
+.qc-tag-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .qc-tag.custom {

@@ -51,6 +51,8 @@ import type {
   QcReport,
   QcSummary,
   WeaponReport,
+  ScriptPair,
+  ScriptDiffTarget,
   ItemCatalog,
   ItemDetail,
   WeaponSound,
@@ -313,6 +315,56 @@ function mockBeepDataUrl(): string {
   for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
   mockBeepCache = `data:audio/wav;base64,${btoa(bin)}`;
   return mockBeepCache;
+}
+
+/** 脚本比对窗口当前目标（浏览器预览用） */
+let mockDiffTarget: ScriptDiffTarget | null = null;
+
+/** 演示用的原版 / MOD 脚本原文：带一行改数值和一行新增字段 */
+function mockScriptPair(script: string): ScriptPair {
+  const vanilla = [
+    '"weapon_rifle"',
+    "{",
+    '    "printname"        "#L4D_Weapon_Rifle"',
+    '    "viewmodel"        "models/weapons/v_rifle.mdl"',
+    '    "Damage"           "33"',
+    '    "CycleTime"        "0.0875"',
+    '    "ClipSize"         "50"',
+    '    "Bullets"          "1"',
+    '    "SoundData"',
+    "    {",
+    '        "single_shot"   "Rifle.Fire"',
+    '        "reload"        "Rifle.ClipIn"',
+    "    }",
+    "}",
+    "",
+  ].join("\n");
+  const current = [
+    '"weapon_rifle"',
+    "{",
+    '    "printname"        "#L4D_Weapon_Rifle"',
+    '    "viewmodel"        "models/weapons/v_rifle.mdl"',
+    '    "Damage"           "40"',
+    '    "CycleTime"        "0.075"',
+    '    "Range"            "4000"',
+    '    "ClipSize"         "50"',
+    '    "Bullets"          "1"',
+    '    "SoundData"',
+    "    {",
+    '        "single_shot"   "Rifle.Fire"',
+    '        "reload"        "Rifle.ClipIn"',
+    "    }",
+    "}",
+    "",
+  ].join("\n");
+  return {
+    script,
+    name: "M16 突击步枪",
+    printName: "Assault Rifle",
+    vanilla,
+    current,
+    custom: false,
+  };
 }
 
 /** 演示用的武器报告：模拟一个改了射速 / 伤害并替换了枪声的 M16 */
@@ -1563,6 +1615,32 @@ export const mockApi = {
     void fileName;
     void path;
     return mockBeepDataUrl();
+  },
+
+  async weaponScriptPair(
+    libraryId: string | null | undefined,
+    fileName: string,
+    script: string,
+  ): Promise<ScriptPair> {
+    await delay(80);
+    void libraryId;
+    void fileName;
+    return mockScriptPair(script);
+  },
+
+  async openScriptDiff(
+    libraryId: string | null | undefined,
+    fileName: string,
+    script: string,
+    name: string,
+  ): Promise<boolean> {
+    await delay(20);
+    mockDiffTarget = { libraryId: libraryId ?? null, fileName, script, name };
+    return true;
+  },
+
+  async scriptDiffCurrent(): Promise<ScriptDiffTarget | null> {
+    return mockDiffTarget;
   },
 
   async itemCatalog(): Promise<ItemCatalog> {

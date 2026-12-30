@@ -275,6 +275,30 @@ export interface WeaponReport {
   weapons: WeaponInfo[];
 }
 
+/** 脚本比对窗口：原版脚本与 MOD 脚本原文 */
+export interface ScriptPair {
+  /** 规范化后的包内脚本路径 */
+  script: string;
+  /** 脚本中文名 */
+  name: string;
+  /** 脚本里的 printname */
+  printName: string;
+  /** 原版脚本原文；官方没有 / 读不到时为 null */
+  vanilla: string | null;
+  /** MOD 包里的脚本原文；包里没有时为 null */
+  current: string | null;
+  /** MOD 新增的官方没有的脚本 */
+  custom: boolean;
+}
+
+/** 脚本比对窗口当前比对的目标 */
+export interface ScriptDiffTarget {
+  libraryId: string | null;
+  fileName: string;
+  script: string;
+  name: string;
+}
+
 /* ---------- 工具箱 · 物品档案 ---------- */
 
 export interface ItemCategory {
