@@ -989,3 +989,26 @@
 [data-skin="wuli"] #app .view.browse-fit .browse {
   overflow: visible;
 }
+
+/*
+ * 首页：三张 .card（游戏状态 / 版本 / Steam）都带 --shadow-md（0 10px 26px）。
+ * 雾璃下 .view 的内边距被清零、它自己又是整页的滚动容器，滚动口正好压在卡片外沿上：
+ * 投影一离开卡片左 / 右侧就被裁断，底角只剩一块直上直下的直角阴影（页面外侧那圈
+ * 25px 留白反而干干净净）。
+ *
+ * 把首页 .view 的滚动口向留白里左右各借 18px：负外边距 + 等量内边距，卡片本体位置
+ * 不变（左右仍离窗口 25px），投影在 18px 里衰减到看不见；再把首页可见时的 .main
+ * 放开 overflow，让这 18px 真正落在 .main 的留白里而不是被它裁掉。
+ * .main 同样限定「首页当前可见」：切到其它页时首页只是 display: none 藏起来，
+ * .view.home-view 仍在 DOM 里，不排除掉的话会顺带放开别的页面的裁剪。
+ */
+[data-skin="wuli"] #app .main:has(> .page:not([style*="display: none"]) .view.home-view) {
+  overflow: visible;
+}
+
+[data-skin="wuli"] #app .view.home-view {
+  margin-left: -18px;
+  margin-right: -18px;
+  padding-left: 18px;
+  padding-right: 18px;
+}

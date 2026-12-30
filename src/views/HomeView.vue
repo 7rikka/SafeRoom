@@ -155,7 +155,7 @@ const updateNote = computed(() => {
 </script>
 
 <template>
-  <section class="view">
+  <section class="view home-view">
     <header class="head">
       <div>
         <h1>首页</h1>
