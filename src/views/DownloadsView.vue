@@ -1698,7 +1698,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   overflow-y: auto;
   scrollbar-gutter: stable;
   /* 右内边距减掉滚动条那条缝（--sb-gutter 由脚本量出），卡片右缘才和上面的汇总卡对齐 */
-  padding: 0 max(0px, calc(26px - var(--sb-gutter, 0px))) 30px 26px;
+  padding: 0 max(0px, calc(26px - var(--sb-gutter, 0px))) 26px 26px;
 }
 
 /*

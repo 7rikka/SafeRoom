@@ -402,6 +402,16 @@ export function translateTag(tag: string, lang: "zh" | "en"): string {
  */
 const WORKSHOP_TAG_LABEL: Record<string, string> = {
   Survivors: "幸存者",
+  // 特感在工坊里玩家一律按英文原名认（Boomer / Charger …），
+  // 中文译名（呕吐者 / 冲撞者）反而对不上号，筛选面板里直接用原名
+  Boomer: "Boomer",
+  Charger: "Charger",
+  Hunter: "Hunter",
+  Jockey: "Jockey",
+  Smoker: "Smoker",
+  Spitter: "Spitter",
+  Tank: "Tank",
+  Witch: "Witch",
 };
 
 /** 工坊标签面板里那一行文字：先查面板专用覆盖，其余走通用翻译 */

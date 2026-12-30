@@ -399,7 +399,7 @@ const updateNote = computed(() => {
 .view {
   height: 100%;
   overflow-y: auto;
-  padding: 22px 26px 30px;
+  padding: 22px 26px 26px;
 }
 
 .head {
