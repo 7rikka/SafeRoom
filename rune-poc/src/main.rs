@@ -55,6 +55,7 @@ mod groups;
 mod icons;
 mod import_drop;
 mod lists;
+mod mapinfo;
 mod net;
 mod notify;
 mod perf;
@@ -445,6 +446,8 @@ struct App {
     detail_field_view: usize,
     /// 拆包分析缓存：(key, size, 结果)
     detail_unpack: Option<(String, u64, Option<views::detail::Unpack>)>,
+    /// 地图信息里每个战役当前选中的模式（对应主线 mapModeChoice）
+    detail_map_modes: HashMap<String, String>,
     /// 正在校验的 MOD key
     detail_checking: Option<String>,
     /// 单条校验进度浮层是否被用户收起（只影响显示，不影响后台校验）
@@ -921,7 +924,15 @@ struct App {
     dbg_filter: usize,
     dbg_kw: rune::TextEdit,
     dbg_paused: bool,
+    dbg_follow: bool,
     dbg_caches_open: bool,
+    dbg_authors_open: bool,
+    dbg_authors_clear_armed: bool,
+    dbg_authors_note: String,
+    dbg_caches_note: String,
+    dbg_hint: String,
+    dbg_copied_seq: Option<u64>,
+    dbg_copied_at: u64,
     dbg_exported: Option<String>,
     debug_win_open: bool,
     dbg_close_requested: bool,
@@ -7550,6 +7561,7 @@ fn init() -> App {
         detail_addon_view: 2,
         detail_field_view: 0,
         detail_unpack: None,
+        detail_map_modes: HashMap::new(),
         detail_checking: None,
         verify_hud_dismissed: false,
         detail_check_slot: Arc::new(Mutex::new(None)),
@@ -7915,7 +7927,15 @@ fn init() -> App {
         dbg_filter: 0,
         dbg_kw: rune::TextEdit::new(""),
         dbg_paused: false,
+        dbg_follow: true,
         dbg_caches_open: false,
+        dbg_authors_open: false,
+        dbg_authors_clear_armed: false,
+        dbg_authors_note: String::new(),
+        dbg_caches_note: String::new(),
+        dbg_hint: String::new(),
+        dbg_copied_seq: None,
+        dbg_copied_at: 0,
         dbg_exported: None,
         debug_win_open: false,
         dbg_close_requested: false,
@@ -8145,7 +8165,16 @@ fn debug_poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         s.dbg_close_requested = false;
         tx.close_window();
     }
-    false
+    let mut dirty = false;
+    if let Some(_seq) = s.dbg_copied_seq {
+        if debug_console::now_ms().saturating_sub(s.dbg_copied_at) >= 1200 {
+            s.dbg_copied_seq = None;
+            dirty = true;
+        } else {
+            tx.wake_after(std::time::Duration::from_millis(200));
+        }
+    }
+    dirty
 }
 
 /// 调试窗口全局快捷键（默认 Ctrl+F12，可在设置页录制成别的组合）。

@@ -32,6 +32,9 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6
     # 不开时 debug 构建只要出现半透明遮罩就会触发
     # `Kind::BackdropBlur queried without BACKDROP_BLUR_HOOK registered` 断言崩溃
     "layer-effects",
+    # 彩色图标（如品牌标记 BRAND 的深色底 + 描边）走 rune-svg 彩色栅格化；
+    # 不开 svg 时它们被判定成无颜色内容，标题栏品牌图标会变成空白方块
+    "svg",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6aad184049675e650d5c", default-features = false, features = ["shell-layout"] }
 serde = { version = "1", features = ["derive"] }

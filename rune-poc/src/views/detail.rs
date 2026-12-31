@@ -1,8 +1,8 @@
 //! MOD 详情抽屉：逐项对齐主线 `src/components/ModDetailDrawer.vue`（雾璃皮肤）。
 //!
 //! 右侧推入 + 遮罩；内容顺序与主线一致：顶栏 → 16:9 封面 → 标题行 → 徽章 →
-//! 两列键值卡 → 前置依赖 → 标签 → 简介 → 工坊数据 → 多版本 → 拆包分析 →
-//! 质检入口 → 文件指纹 → 附加信息 → 完整信息 → 底部文件栏（游戏库再有操作栏）。
+//! 质检入口 → 两列键值卡 → 前置依赖 → 标签 → 简介 → 工坊数据 → 多版本 → 拆包分析 →
+//! 文件指纹 → 地图信息 → 附加信息 → 完整信息 → 底部文件栏（游戏库再有操作栏）。
 //! 最上层是质检明细弹窗与封面大图灯箱。
 
 use std::path::Path;
@@ -15,8 +15,8 @@ use rune_kit::Kit;
 
 use crate::data::{self, resolve_inside, ModItem};
 use crate::icons::{
-    ALERT, AUDIO, COPY, DOWNLOAD, EYE, EXTERNAL, FILE, FOLDER, IMAGE, MAP, MODEL, PACKAGE,
-    PENCIL, REFRESH, SERVERS, SHIELD, SPRAY, TAG, USER, VPK, WORKSHOP, X,
+    ALERT, AUDIO, CHEVRON_RIGHT, COPY, DOWNLOAD, EXTERNAL, FILE, FOLDER, IMAGE, MAP, MODEL,
+    PACKAGE, PENCIL, REFRESH, SERVERS, SHIELD, SPRAY, TAG, USER, VPK, WORKSHOP, X,
 };
 use crate::theme::{self, BtnKind, button, fmt_size, tok};
 use crate::App;
@@ -54,6 +54,8 @@ pub struct Unpack {
     pub analysis: Option<Analysis>,
     /// 包内 `addoninfo.txt` 原文
     pub addoninfo: Option<String>,
+    /// 包内 `missions/*.txt` + `maps/*.bsp` 解析出的地图信息
+    pub map_info: Option<crate::mapinfo::MapInfo>,
 }
 
 /// 读一个 MOD 的 VPK 目录树并汇总：文件数、解包体积、顶层目录分布、addoninfo 原文。
@@ -122,6 +124,7 @@ pub fn unpack(root: &Path, key: &str) -> Option<Unpack> {
         .and_then(|e| vpk.read_entry(e).ok())
         .map(|b| String::from_utf8_lossy(&b).replace('\r', "").trim().to_owned())
         .filter(|s| !s.is_empty());
+    let map_info = crate::mapinfo::read_map_info(&vpk);
     Some(Unpack {
         files: vpk.entries.len(),
         total_bytes: total,
@@ -129,6 +132,7 @@ pub fn unpack(root: &Path, key: &str) -> Option<Unpack> {
         dirs,
         analysis,
         addoninfo,
+        map_info,
     })
 }
 
@@ -154,6 +158,7 @@ struct QcInfo {
     cls: &'static str,
     verdict: &'static str,
     live: u64,
+    file_count: u64,
     content_files: u64,
     checked_at: Option<u64>,
     issues: Vec<String>,
@@ -200,6 +205,7 @@ fn qc_info(root: &Path, m: &ModItem) -> Option<QcInfo> {
         cls,
         verdict,
         live: num("live"),
+        file_count,
         content_files: file_count.saturating_sub(meta_files),
         checked_at: q.get("checkedAt").and_then(|x| x.as_u64()),
         issues,
@@ -718,11 +724,19 @@ fn link_buttons(url: Option<&str>, ic: &'static rune::Icon, label: &'static str)
 
 /// 主线 `.kv`：两列网格，标签在上、值在下，只有一层卡
 fn kv_block(s: &App, m: &ModItem, k: &Kit) -> El {
-    let files_txt = match s.detail_unpack.as_ref() {
-        Some((k2, sz, Some(u))) if k2 == &m.key && *sz == m.size => format!("{} 个", fmt_num(u.files as u64)),
-        Some((k2, sz, _)) if k2 == &m.key && *sz == m.size => "—".to_owned(),
-        _ => "—".to_owned(),
-    };
+    let meta = mod_meta(&s.active_lib_root(), &m.key, &m.workshop_id);
+    let ws_size = meta
+        .as_ref()
+        .and_then(|v| v.get("fileSize").and_then(|x| x.as_u64()))
+        .filter(|v| *v > 0 && *v != m.size);
+    let rating = meta
+        .as_ref()
+        .and_then(|v| v.get("rating").and_then(|x| x.as_u64()))
+        .filter(|v| *v > 0);
+    let rating_count = meta
+        .as_ref()
+        .and_then(|v| v.get("ratingCount").and_then(|x| x.as_u64()))
+        .filter(|v| *v > 0);
     let source = if m.is_workshop || !m.workshop_id.is_empty() {
         "创意工坊".to_owned()
     } else if let Some(dir) = s.settings.game_dir() {
@@ -758,7 +772,21 @@ fn kv_block(s: &App, m: &ModItem, k: &Kit) -> El {
 
     let mut cells: Vec<El> = Vec::new();
     cells.push(kv_cell("作者", kv_text(&author)));
-    cells.push(kv_cell("体积", kv_text(&fmt_size(m.size))));
+    let size_val = row()
+        .gap(6.0)
+        .center_y()
+        .child(kv_text(&fmt_size(m.size)))
+        .child(
+            ws_size
+                .map(|sz| {
+                    text(format!("工坊 {}", fmt_size(sz)))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tok::text3())
+                        .truncate()
+                })
+                .unwrap_or_else(|| el()),
+        );
+    cells.push(kv_cell("体积", size_val));
     cells.push(kv_cell(
         "安装时间",
         kv_text(&m.modified_at.map(data::format_date).unwrap_or_default()),
@@ -766,7 +794,27 @@ fn kv_block(s: &App, m: &ModItem, k: &Kit) -> El {
     if let Some(pub_at) = m.published_at {
         cells.push(kv_cell("发表时间", kv_text(&data::format_date(pub_at))));
     }
-    cells.push(kv_cell("文件", kv_text(&files_txt)));
+    let rating_val = if let Some(r) = rating {
+        let mut rr = row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(format!("★ {:.1}", r as f32))
+                    .font(TextStyle::new(12.5, 500.0))
+                    .color(tok::warn_text()),
+            );
+        if let Some(cnt) = rating_count {
+            rr = rr.child(
+                text(format!("{} 条评价", fmt_num(cnt)))
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tok::text3()),
+            );
+        }
+        rr
+    } else {
+        kv_text("—")
+    };
+    cells.push(kv_cell("评分", rating_val));
     cells.push(kv_cell("来源", kv_text(&source)));
     if !updated.is_empty() {
         cells.push(kv_cell("工坊更新", kv_text(&updated)));
@@ -1226,92 +1274,358 @@ fn unpack_block(s: &App, m: &ModItem) -> El {
 }
 
 /// 主线 `.qc-entry`：单行质检入口，明细在 QcDialog
+/// 主线 `.qc-block > .qc-entry`：结论标题 + 统计副文案 + 「查看明细」，独立成块
 fn qc_entry(root: &Path, m: &ModItem) -> El {
     let qc = qc_info(root, m);
-    let (cls, verdict, meta) = match &qc {
+    let (cls, title, sub) = match &qc {
         Some(q) => (
             q.cls,
-            q.verdict,
+            match q.cls {
+                "ok" => "质检通过 · 无冲突",
+                "warn" => "质检提醒 · 能用但有毛病",
+                _ => "质检不通过 · 装了不生效",
+            }
+            .to_owned(),
             format!(
-                "{} / {} 个文件会被读取 · {}",
+                "已核对 {} 个条目，{} 个会被游戏读取 · {}",
+                fmt_num(q.file_count),
                 fmt_num(q.live),
-                fmt_num(q.content_files),
                 q.checked_at
                     .map(|t| data::format_relative(Some(t)))
-                    .unwrap_or_else(|| "点开看明细".to_owned())
+                    .unwrap_or_default()
             ),
         ),
-        None => ("none", "未质检", "点开看明细".to_owned()),
+        None => (
+            "none",
+            "尚未质检".to_owned(),
+            "点开看明细，确认这个包会不会生效".to_owned(),
+        ),
     };
-    let verdict_bg = match cls {
-        "warn" => tok::warn_soft(),
-        "invalid" => tok::danger_soft(),
-        _ => tok::panel2(),
+    let (bg, bd, fg) = match cls {
+        "ok" => (tok::ok_soft(), tok::ok_line(), tok::ok_text()),
+        "warn" => (tok::warn_soft(), tok::warn_line(), tok::warn_text()),
+        "invalid" => (tok::danger_soft(), tok::danger_line(), tok::danger_text()),
+        _ => (tok::fill_soft(), tok::border(), tok::text2()),
     };
-    let verdict_fg = match cls {
-        "warn" => tok::warn_text(),
-        "invalid" => tok::danger_text(),
-        _ => tok::text2(),
-    };
-    let verdict_bd = match cls {
-        "warn" => tok::warn_soft(),
-        "invalid" => tok::danger_line(),
-        _ => tok::border(),
-    };
-    row()
+    col()
         .w_full()
-        .gap(8.0)
-        .px(10.0)
-        .py(9.0)
-        .radius(8.0)
-        .fill(tok::fill())
-        .border(1.0, tok::border())
-        .hover_fill(tok::hover())
-        .hover_border(tok::border_strong())
-        .cursor(rune::Cursor::Pointer)
-        .label("查看质检明细")
-        .on_press(|s: &mut App, _tx: &mut Tx| {
-            if !s.detail_qc_open {
-                s.qc_ui.reset();
-            }
-            s.detail_qc_open = true;
-            // 顺带解析这个 MOD 的武器改动（有武器改动时质检弹窗会多出「武器」页签）
-            crate::views::qc_weapon::ensure_report(s);
-        })
-        .child(icon(&SHIELD, 13.0).color(tok::text3()))
-        .child(
-            text("质检".to_owned())
-                .font(TextStyle::new(12.0, 600.0))
-                .color(tok::text()),
-        )
+        .mt(14.0)
         .child(
             row()
-                .h(18.0)
-                .px(7.0)
+                .w_full()
+                .gap(10.0)
+                .px(10.0)
+                .py(9.0)
+                .radius(12.0)
+                .fill(bg)
+                .border(1.0, bd)
                 .center_y()
-                .radius(4.0)
-                .fill(verdict_bg)
-                .border(1.0, verdict_bd)
+                .cursor(rune::Cursor::Pointer)
+                .label("查看质检明细")
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    if !s.detail_qc_open {
+                        s.qc_ui.reset();
+                    }
+                    s.detail_qc_open = true;
+                    // 顺带解析这个 MOD 的武器改动（有武器改动时质检弹窗会多出「武器」页签）
+                    crate::views::qc_weapon::ensure_report(s);
+                })
                 .child(
-                    text(verdict.to_owned())
-                        .font(TextStyle::new(11.5, 600.0))
-                        .color(verdict_fg),
+                    row()
+                        .size(32.0, 32.0)
+                        .center()
+                        .radius(999.0)
+                        .fill(tok::panel())
+                        .child(icon(&SHIELD, 16.0).color(fg)),
+                )
+                .child(
+                    col()
+                        .gap(1.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text(title)
+                                .font(TextStyle::new(13.0, 700.0))
+                                .color(fg)
+                                .truncate(),
+                        )
+                        .child(
+                            text(sub)
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(tok::text3())
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .h(26.0)
+                        .px(8.0)
+                        .gap(2.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(tok::panel())
+                        .border(1.0, tok::border())
+                        .child(
+                            text("查看明细".to_owned())
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(tok::text2()),
+                        )
+                        .child(icon(&CHEVRON_RIGHT, 12.0).color(tok::text2())),
                 ),
         )
-        .child(
-            text(meta)
-                .font(TextStyle::new(11.0, 400.0))
+}
+
+// ============================================================================
+// 地图信息（对齐主线 ModDetailDrawer.vue 的 mapInfo 区块）
+// ============================================================================
+
+const MODE_LABELS: [(&str, &str); 6] = [
+    ("coop", "战役"),
+    ("versus", "对抗"),
+    ("survival", "生存"),
+    ("scavenge", "清道夫"),
+    ("realism", "写实"),
+    ("versus_survival", "对抗生存"),
+];
+
+fn mode_label(key: &str) -> String {
+    MODE_LABELS
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| (*v).to_owned())
+        .unwrap_or_else(|| key.to_owned())
+}
+
+fn map_choice_key(c: &crate::mapinfo::MapCampaign, i: usize) -> String {
+    if !c.file.is_empty() {
+        c.file.clone()
+    } else if !c.name.is_empty() {
+        c.name.clone()
+    } else if !c.title.is_empty() {
+        c.title.clone()
+    } else {
+        format!("campaign-{i}")
+    }
+}
+
+fn map_default_mode(c: &crate::mapinfo::MapCampaign) -> &str {
+    c.modes
+        .iter()
+        .find(|m| m.key.eq_ignore_ascii_case("coop"))
+        .or_else(|| c.modes.first())
+        .map(|m| m.key.as_str())
+        .unwrap_or("")
+}
+
+fn map_selected_mode(s: &App, c: &crate::mapinfo::MapCampaign, i: usize) -> String {
+    s.detail_map_modes
+        .get(&map_choice_key(c, i))
+        .cloned()
+        .unwrap_or_else(|| map_default_mode(c).to_owned())
+}
+
+fn map_build_cmd(s: &App, c: &crate::mapinfo::MapCampaign, i: usize, map: Option<&str>) -> String {
+    let mode = map_selected_mode(s, c, i);
+    let m = map.or(c.start_map.as_deref()).unwrap_or("");
+    if mode.is_empty() {
+        format!("map {m}")
+    } else {
+        format!("map {m} {mode}")
+    }
+}
+
+fn map_info_block(s: &App, m: &ModItem) -> Option<El> {
+    let info = s
+        .detail_unpack
+        .as_ref()
+        .filter(|(k, sz, _)| k == &m.key && *sz == m.size)
+        .and_then(|(_, _, u)| u.as_ref())
+        .and_then(|u| u.map_info.as_ref())?;
+    let tag = if info.has_mission {
+        "missions/*.txt"
+    } else {
+        "maps/*.bsp"
+    };
+    let mut campaigns = col().gap(12.0);
+    for (ci, c) in info.campaigns.iter().enumerate() {
+        let mut cc = col().gap(0.0);
+        if ci > 0 {
+            cc = cc.pt(12.0).border_sides([1.0, 0.0, 0.0, 0.0], tok::border());
+        }
+        let head_name = if !c.title.is_empty() {
+            &c.title
+        } else {
+            &c.name
+        };
+        if !head_name.is_empty() {
+            cc = cc.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text(head_name.clone())
+                            .font(TextStyle::new(12.5, 600.0))
+                            .color(tok::text())
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(chip_text(&format!("{} 关", c.chapters.len()), "")),
+            );
+        }
+        if let Some(start) = c.start_map.as_deref() {
+            let cmd = map_build_cmd(s, c, ci, Some(start));
+            let cmd_copy = cmd.clone();
+            cc = cc.mt(9.0).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .px(9.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(tok::fill_soft())
+                    .border(1.0, tok::border())
+                    .child(
+                        text("建图代码".to_owned())
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tok::text3()),
+                    )
+                    .child(
+                        text(cmd)
+                            .font(TextStyle::new(11.5, 400.0).mono())
+                            .color(tok::text())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        row()
+                            .h(22.0)
+                            .px(7.0)
+                            .gap(3.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(tok::panel())
+                            .border(1.0, tok::border())
+                            .cursor(rune::Cursor::Pointer)
+                            .label("复制建图代码")
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                tx.copy(cmd_copy.clone());
+                                s.toast_info(format!("已复制建图代码 {cmd_copy}"));
+                            })
+                            .child(icon(&COPY, 11.0).color(tok::text2()))
+                            .child(
+                                text("复制".to_owned())
+                                    .font(TextStyle::new(10.5, 400.0))
+                                    .color(tok::text2()),
+                            ),
+                    ),
+            );
+        }
+        if !c.modes.is_empty() {
+            let mut modes_row = row().w_full().gap(6.0).mt(9.0).flex_wrap().center_y().child(
+                text("支持模式".to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tok::text3()),
+            );
+            let cur = map_selected_mode(s, c, ci);
+            for mm in &c.modes {
+                let key = mm.key.clone();
+                let label = mode_label(&key);
+                let on = cur == key;
+                let ckey = map_choice_key(c, ci);
+                modes_row = modes_row.child(
+                    row()
+                        .h(22.0)
+                        .px(8.0)
+                        .center_y()
+                        .radius(999.0)
+                        .fill(if on { tok::accent_soft() } else { tok::fill() })
+                        .border(1.0, if on { tok::accent() } else { tok::border() })
+                        .cursor(rune::Cursor::Pointer)
+                        .label(format!("{} · {} 关", label, mm.chapters))
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.detail_map_modes.insert(ckey.clone(), key.clone());
+                        })
+                        .child(
+                            text(label)
+                                .font(TextStyle::new(11.0, if on { 600.0 } else { 400.0 }))
+                                .color(if on { tok::accent_text() } else { tok::text2() }),
+                        ),
+                );
+            }
+            cc = cc.child(modes_row);
+        } else {
+            cc = cc.mt(8.0).child(
+                text("包里没有战役文件，支持的模式只能进游戏里看；下面是从 maps/ 里找到的地图。".to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tok::text3())
+                    .wrap(),
+            );
+        }
+        let mut chapters = col().w_full().gap(1.0).mt(8.0);
+        for ch in &c.chapters {
+            let cmd = map_build_cmd(s, c, ci, Some(&ch.map));
+            chapters = chapters.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .center_y()
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .hover_fill(tok::fill_soft())
+                    .cursor(rune::Cursor::Pointer)
+                    .label(format!("复制建图代码 {cmd}"))
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        tx.copy(cmd.clone());
+                        s.toast_info(format!("已复制建图代码 {cmd}"));
+                    })
+                    .child(
+                        text(ch.index.to_string())
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tok::text3()),
+                    )
+                    .child(
+                        text(if ch.title.is_empty() {
+                            ch.map.clone()
+                        } else {
+                            ch.title.clone()
+                        })
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(if ch.in_vpk { tok::text() } else { tok::text3() })
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        text(ch.map.clone())
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tok::text3())
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(icon(&COPY, 11.0).color(tok::text3())),
+            );
+        }
+        cc = cc.child(chapters);
+        let missing = c.chapters.iter().filter(|ch| !ch.in_vpk).count();
+        if missing > 0 {
+            cc = cc.mt(8.0).child(
+                text(format!(
+                    "有 {missing} 关的 bsp 不在这个包里——合集按分卷下载时，这部分在别的 VPK 里。"
+                ))
+                .font(TextStyle::new(10.5, 400.0))
                 .color(tok::text3())
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(icon(&EYE, 12.0).color(tok::text3()))
-        .child(
-            text("详情".to_owned())
-                .font(TextStyle::new(11.0, 400.0))
-                .color(tok::text3()),
-        )
+                .wrap(),
+            );
+        }
+        campaigns = campaigns.child(cc);
+    }
+    Some(block("地图信息", Some(tag), None, campaigns))
 }
 
 /// 主线 `.fingerprint` + 右上「重算 sha1」
@@ -1768,6 +2082,11 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         );
     }
 
+    // ---- 质检入口（主线在档案包警告之后、键值卡之前） ----
+    if m.archive.is_none() {
+        content = content.child(qc_entry(&root, m));
+    }
+
     // ---- 键值卡（紧贴 chips，主线 `.kv` margin-top 16） ----
     content = content.child(kv_block(s, m, k).mt(16.0));
 
@@ -1806,9 +2125,10 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         content = content.child(vb);
     }
     content = content.child(unpack_block(s, m));
-    // 主线质检入口也是 .block（margin-top: 18px），与上下区块间距保持一致
-    content = content.child(qc_entry(&root, m).mt(18.0));
     content = content.child(sha_block(m));
+    if let Some(mb) = map_info_block(s, m) {
+        content = content.child(mb);
+    }
     let unpack_addon = s
         .detail_unpack
         .as_ref()

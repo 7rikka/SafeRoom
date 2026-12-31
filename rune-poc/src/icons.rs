@@ -10,7 +10,7 @@ pub static SEARCH: Icon = Icon {
 pub static BRAND: Icon = Icon {
     name: "sr-brand",
     view: 128.0,
-    body: r##"<defs><linearGradient id="srb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b2029"/><stop offset="1" stop-color="#0b0d11"/></linearGradient></defs><rect x="1" y="1" width="126" height="126" rx="27" fill="url(#srb)" stroke="#2b323d"/><path d="M64 22 100 42v44L64 106 28 86V42z" fill="none" stroke="#e9edf3" stroke-width="6" stroke-linejoin="round"/><path d="M28 42 64 62l36-20M64 62v44" fill="none" stroke="#7d8794" stroke-width="5" stroke-linejoin="round"/><path d="M50 70l10 10 20-22" fill="none" stroke="#e8564a" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>"##,
+    body: r##"<rect x="1" y="1" width="126" height="126" rx="27" fill="#141922" stroke="#2b323d"/><path d="M28 15h72a13 13 0 0 1 13 13v14H15V28a13 13 0 0 1 13-13z" fill="#242c38" opacity="0.4"/><path d="M64 22 100 42v44L64 106 28 86V42z" fill="none" stroke="#e9edf3" stroke-width="6" stroke-linejoin="round"/><path d="M28 42 64 62l36-20M64 62v44" fill="none" stroke="#7d8794" stroke-width="5" stroke-linejoin="round"/><path d="M50 70l10 10 20-22" fill="none" stroke="#e8564a" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>"##,
 };
 
 pub static WIN_MIN: Icon = Icon {
