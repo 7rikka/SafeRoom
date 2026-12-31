@@ -14,7 +14,7 @@ use rune_kit::Kit;
 use serde::Deserialize;
 
 use crate::data::{resolve_inside, ModItem};
-use crate::icons::X;
+use crate::icons::{ARROW_DOWN, ARROW_UP, X};
 use crate::theme::{fmt_size, tok};
 use crate::App;
 
@@ -417,6 +417,81 @@ fn tag(label: &str, tone: &str, tip: String) -> El {
         .child(text(label.to_owned()).font(TextStyle::new(9.0, 400.0)).color(fg))
 }
 
+/// 单张问题卡片，对应主线 `.qc-issue`（左右两列瀑布流复用）
+fn issue_card(issue: &QcIssue) -> El {
+    let (dot, bg, bd) = match issue.level.as_str() {
+        "error" => (tok::danger(), tok::danger_soft(), tok::danger_line()),
+        "warn" => (tok::warn(), tok::warn_soft(), tok::warn_line()),
+        _ => (tok::text2(), tok::fill(), tok::border()),
+    };
+    let mut card = col()
+        .w_full()
+        .gap(4.0)
+        .px(11.0)
+        .py(9.0)
+        .radius(7.0)
+        .fill(bg)
+        .border(1.0, bd)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(999.0).fill(dot))
+                .child(
+                    text(issue.title.clone())
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(tok::text()),
+                )
+                // 主线 .qc-count { margin-left: auto }：计数顶到卡片右上
+                .child(
+                    row()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .justify_end()
+                        .child(
+                            text(if issue.count > 0 { issue.count.to_string() } else { String::new() })
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tok::text2()),
+                        ),
+                ),
+        )
+        .child(
+            text(issue.detail.clone())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(tok::text2())
+                .wrap(),
+        );
+    if !issue.samples.is_empty() {
+        let mut samples = col().w_full().gap(0.0).mt(3.0);
+        for s in issue.samples.iter().take(200) {
+            samples = samples.child(
+                text(format!("· {s}"))
+                    .font(TextStyle::new(10.5, 400.0).mono())
+                    .color(tok::text3())
+                    .label(s.clone())
+                    .truncate(),
+            );
+        }
+        if issue.samples.len() > 200 {
+            samples = samples.child(
+                text(format!("…… 还有 {} 条", issue.samples.len() - 200))
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tok::text3()),
+            );
+        }
+        card = card.child(
+            col()
+                .w_full()
+                .max_h(186.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(samples),
+        );
+    }
+    card
+}
+
 fn stat_cell(label: &str, value: String, size: String, tone: &str) -> El {
     let fg = match tone {
         "warn" => tok::warn_text(),
@@ -447,12 +522,19 @@ fn stat_cell(label: &str, value: String, size: String, tone: &str) -> El {
                 .center_y()
                 .gap(5.0)
                 .child(text(value).font(TextStyle::new(12.5, 600.0).mono()).color(fg))
+                // 对齐主线 .qc-stat-size { margin-left: auto }：体积/占比顶到格子右下角
                 .child(
-                    text(size)
-                        .font(TextStyle::new(9.5, 400.0).mono())
-                        .color(tok::text3())
+                    row()
+                        .w(0.0)
                         .grow(1.0)
-                        .truncate(),
+                        .min_w(0.0)
+                        .justify_end()
+                        .child(
+                            text(size)
+                                .font(TextStyle::new(9.5, 400.0).mono())
+                                .color(tok::text3())
+                                .truncate(),
+                        ),
                 ),
         )
 }
@@ -613,71 +695,17 @@ fn basic_page(report: &QcReport, m: &ModItem, k: &Kit) -> El {
                 .font(TextStyle::new(11.0, 600.0))
                 .color(tok::text3()),
         );
-        for issue in issues {
-            let (dot, bg, bd) = match issue.level.as_str() {
-                "error" => (tok::danger(), tok::danger_soft(), tok::danger_line()),
-                "warn" => (tok::warn(), tok::warn_soft(), tok::warn_line()),
-                _ => (tok::text2(), tok::fill(), tok::border()),
-            };
-            let mut card = col()
-                .w_full()
-                .gap(4.0)
-                .px(11.0)
-                .py(9.0)
-                .radius(7.0)
-                .fill(bg)
-                .border(1.0, bd)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(el().size(6.0, 6.0).radius(999.0).fill(dot))
-                        .child(
-                            text(issue.title.clone())
-                                .font(TextStyle::new(12.5, 600.0))
-                                .color(tok::text()),
-                        )
-                        .child(
-                            text(if issue.count > 0 { issue.count.to_string() } else { String::new() })
-                                .font(TextStyle::new(10.5, 400.0).mono())
-                                .color(tok::text2()),
-                        ),
-                )
-                .child(
-                    text(issue.detail.clone())
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(tok::text2())
-                        .wrap(),
-                );
-            if !issue.samples.is_empty() {
-                let mut samples = col().w_full().gap(0.0).mt(3.0);
-                for s in issue.samples.iter().take(200) {
-                    samples = samples.child(
-                        text(format!("· {s}"))
-                            .font(TextStyle::new(10.5, 400.0).mono())
-                            .color(tok::text3())
-                            .label(s.clone())
-                            .truncate(),
-                    );
-                }
-                if issue.samples.len() > 200 {
-                    samples = samples.child(
-                        text(format!("…… 还有 {} 条", issue.samples.len() - 200))
-                            .font(TextStyle::new(10.5, 400.0))
-                            .color(tok::text3()),
-                    );
-                }
-                card = card.child(
-                    col()
-                        .w_full()
-                        .max_h(186.0)
-                        .scroll(ScrollSpec { stick_bottom: false })
-                        .child(samples),
-                );
+        // 对齐主线 .qc-issues { columns: 2 }：左右两列，卡片按内容高度自然堆叠
+        let mut left = col().w(0.0).grow(1.0).min_w(0.0).gap(10.0);
+        let mut right = col().w(0.0).grow(1.0).min_w(0.0).gap(10.0);
+        for (i, issue) in issues.iter().enumerate() {
+            if i % 2 == 0 {
+                left = left.child(issue_card(issue));
+            } else {
+                right = right.child(issue_card(issue));
             }
-            body = body.child(card);
         }
+        body = body.child(row().w_full().items_start().gap(10.0).child(left).child(right));
     } else {
         body = body.child(
             text("没有发现问题。".to_owned())
@@ -915,7 +943,7 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
             .label(format!("联合质检的分包：{}", sc.members.join("、"))),
         );
     }
-    // 图例兼多选筛选器：与主线 .qc-legend 一致，含「全部」清除按钮
+    // 图例兼多选筛选器：与主线 .qc-legend 一致，默认透明，右侧对齐；「全部」清除筛选
     let mut legend = row().gap(2.0).center_y().flex_wrap();
     let all_on = ui.filters == 0;
     legend = legend.child(
@@ -925,8 +953,8 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
             .gap(4.0)
             .center_y()
             .radius(5.0)
-            .fill(if all_on { tok::hover_strong() } else { tok::panel() })
-            .border(1.0, if all_on { tok::border() } else { tok::panel() })
+            .fill(if all_on { tok::hover_strong() } else { Color::TRANSPARENT })
+            .border(1.0, if all_on { tok::border() } else { Color::TRANSPARENT })
             .cursor(rune::Cursor::Pointer)
             .label("显示全部文件（清除筛选）".to_owned())
             .on_press(|s: &mut App, _tx: &mut Tx| s.qc_ui.filters = 0)
@@ -949,8 +977,8 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
                 .gap(4.0)
                 .center_y()
                 .radius(5.0)
-                .fill(if on { tok::hover_strong() } else { tok::panel() })
-                .border(1.0, if on { tok::border() } else { tok::panel() })
+                .fill(if on { tok::hover_strong() } else { Color::TRANSPARENT })
+                .border(1.0, if on { tok::border() } else { Color::TRANSPARENT })
                 .cursor(rune::Cursor::Pointer)
                 .label(t)
                 .on_press(move |s: &mut App, _tx: &mut Tx| {
@@ -964,6 +992,7 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
                 ),
         );
     }
+    // 主线 .qc-detail-bar { justify-content: space-between }：统计在左，图例靠右
     body = body.child(
         row()
             .w_full()
@@ -971,6 +1000,7 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
             .center_y()
             .flex_wrap()
             .child(stat_line)
+            .child(row().w(0.0).grow(1.0).min_w(0.0))
             .child(legend),
     );
 
@@ -1032,6 +1062,7 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
     };
     let has_dirs = !expand_all.is_empty();
     let all_expanded = has_dirs && expand_all.iter().all(|p| is_expanded(p));
+    let all_paths = expand_all.clone();
 
     let (by_model, by_member) = companion_sets(g);
     let mut tree_col = col().w_full().gap(0.0).py(3.0);
@@ -1188,39 +1219,51 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         tree_col = tree_col.child(r);
     }
 
-    let mut left = col().w(460.0).min_w(0.0).gap(5.0);
-    let link_color = if filtering { tok::text3() } else { tok::accent_text() };
+    // 主线 .qc-detail-panes { grid-template-columns: minmax(240px, 42%) 1fr; gap: 12px }
+    let mut left = col().w(0.0).grow(0.42).min_w(240.0).gap(5.0);
+    // 主线 .qc-tree-bar：展开/收起靠右、灰色文字 + 箭头，筛选或已全展开时禁用
+    let link_color = if filtering || all_expanded {
+        tok::text3().alpha(0.45)
+    } else {
+        tok::text3()
+    };
     left = left.child(
-        row()
-            .w_full()
-            .center_y()
-            .gap(10.0)
-            .child(
-                row()
-                    .label(if filtering { "筛选时命中的分支已经全部展开" } else { "展开所有目录" }.to_owned())
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(|s: &mut App, _tx: &mut Tx| {
-                        if s.qc_ui.filters == 0 {
-                            s.qc_ui.expanded.clear();
-                            s.qc_ui.expanded_once = true;
-                        }
-                    })
-                    .child(text("全部展开".to_owned()).font(TextStyle::new(10.5, 400.0)).color(link_color)),
-            )
-            .child(
-                row()
-                    .label(if filtering { "筛选时命中的分支已经全部展开" } else { "只留第一层目录" }.to_owned())
-                    .cursor(rune::Cursor::Pointer)
-                    .on_press(|s: &mut App, _tx: &mut Tx| {
-                        if s.qc_ui.filters == 0 {
-                            s.qc_ui.expanded.clear();
-                            s.qc_ui.expanded_once = false;
-                        }
-                    })
-                    .child(text("全部收起".to_owned()).font(TextStyle::new(10.5, 400.0)).color(link_color)),
-            ),
+        row().w_full().center_y().gap(10.0).child(row().w(0.0).grow(1.0)).child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    row()
+                        .gap(3.0)
+                        .center_y()
+                        .label(if filtering { "筛选时命中的分支已经全部展开" } else { "展开所有目录" }.to_owned())
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            if s.qc_ui.filters == 0 {
+                                s.qc_ui.expanded = all_paths.clone();
+                                s.qc_ui.expanded_once = true;
+                            }
+                        })
+                        .child(icon(&ARROW_DOWN, 11.0).color(link_color))
+                        .child(text("全部展开".to_owned()).font(TextStyle::new(11.0, 400.0)).color(link_color)),
+                )
+                .child(
+                    row()
+                        .gap(3.0)
+                        .center_y()
+                        .label(if filtering { "筛选时命中的分支已经全部展开" } else { "只留第一层目录" }.to_owned())
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut App, _tx: &mut Tx| {
+                            if s.qc_ui.filters == 0 {
+                                s.qc_ui.expanded.clear();
+                                s.qc_ui.expanded_once = true;
+                            }
+                        })
+                        .child(icon(&ARROW_UP, 11.0).color(link_color))
+                        .child(text("全部收起".to_owned()).font(TextStyle::new(11.0, 400.0)).color(link_color)),
+                ),
+        ),
     );
-    let _ = (all_expanded, filtering);
     left = left.child(
         col()
             .w_full()
@@ -1237,7 +1280,8 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
     let by_path: HashMap<&str, &QcRefFile> = g.files.iter().map(|f| (f.path.as_str(), f)).collect();
     let by_key: HashMap<&str, &QcRefFile> = g.files.iter().map(|f| (f.key.as_str(), f)).collect();
     let mut right = col()
-        .grow(1.0)
+        .w(0.0)
+        .grow(0.58)
         .min_w(0.0)
         .gap(10.0)
         .px(14.0)
@@ -1522,7 +1566,7 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         );
     }
 
-    body = body.child(row().w_full().grow(1.0).min_h(0.0).gap(10.0).child(left).child(right));
+    body = body.child(row().w_full().grow(1.0).min_h(0.0).gap(12.0).child(left).child(right));
     let _ = k;
     body
 }
