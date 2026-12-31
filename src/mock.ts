@@ -79,6 +79,7 @@ import type {
   SprayPlanItem,
   SprayStageResult,
   UpdateCheck,
+  UpdateLineProbe,
   UpdatePrefs,
   ToggleReport,
   VpkEntryView,
@@ -726,6 +727,7 @@ let settings: Settings = {
   updateChannel: "stable",
   autoCheckUpdate: true,
   updateUrl: "",
+  updateLine: "",
 };
 
 const delay = (ms = 320) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -3577,6 +3579,7 @@ export const mockApi = {
     channel?: string;
     auto?: boolean;
     url?: string;
+    line?: string;
   }): Promise<UpdatePrefs> {
     await delay(50);
     settings = {
@@ -3584,12 +3587,34 @@ export const mockApi = {
       updateChannel: patch.channel ?? settings.updateChannel,
       autoCheckUpdate: patch.auto ?? settings.autoCheckUpdate,
       updateUrl: patch.url ?? settings.updateUrl,
+      updateLine: patch.line ?? settings.updateLine,
     };
     return {
       channel: settings.updateChannel,
       autoCheck: settings.autoCheckUpdate,
       url: settings.updateUrl,
+      line: settings.updateLine,
     };
+  },
+
+  /** 浏览器预览：假装探测了一遍线路（第一条通、中间两条红、其余通） */
+  async updateProbeLines(): Promise<UpdateLineProbe[]> {
+    await delay(400);
+    const primary = settings.updateUrl.trim() || "https://raw.githubusercontent.com/7rikka/s/master/latest.json";
+    const mirror = (host: string) => ({
+      id: host,
+      label: `${host} 中转`,
+      kind: "mirror",
+      url: `https://${host}/${primary}`,
+    });
+    return [
+      { id: "direct", label: "GitHub 原始线路", kind: "direct", url: primary, ok: false, status: 404, ms: 620, error: "404 找不到 latest.json" },
+      { ...mirror("gh-proxy.com"), ok: true, status: 200, ms: 880, error: null },
+      { ...mirror("gh-proxy.org"), ok: false, status: null, ms: 8010, error: "连不上：超时（演示数据）" },
+      { ...mirror("ghproxy.net"), ok: true, status: 200, ms: 1150, error: null },
+      { ...mirror("ghproxy.com"), ok: true, status: 200, ms: 990, error: null },
+      { id: "jsdelivr", label: "jsDelivr 加速（仅清单文件）", kind: "jsdelivr", url: "https://cdn.jsdelivr.net/gh/7rikka/s@master/latest.json", ok: true, status: 200, ms: 340, error: null },
+    ];
   },
 
   /** 浏览器预览不做规范化，原样存下（真实校验在后端） */

@@ -1,4 +1,4 @@
-import { computed, onBeforeUnmount, onMounted, ref, unref, watch, type Ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, unref, watch, type Ref } from "vue";
 
 /**
  * 卡片网格的窗口化滚动。
@@ -230,10 +230,10 @@ export function useGridWindow(options: GridWindowOptions) {
     [() => unref(options.minColumnWidth), () => unref(options.gap)],
     () => {
       // 换了密度（大图 / 缩略图），行高得重新量。
-      // 必须等 DOM 补完再量（flush: post）：pre 阶段网格还是旧的列宽和行高，
-      // 量出来的是上一套尺寸
+      // 先把旧行高清掉，等 DOM 按新列宽、自然行高重排完再量；否则量到的还是
+      // 上一套密度锁死的行高，会把大图封面压扁 / 卡片高度来回跳
       rowHeight.value = 0;
-      update();
+      void nextTick(() => update());
     },
     { flush: "post" },
   );

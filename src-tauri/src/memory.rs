@@ -37,6 +37,34 @@ pub fn on_window_hidden<R: Runtime>(app: &tauri::AppHandle<R>) {
     });
 }
 
+/// 启动完成后空闲时回收一次内存：WebView2 冷启动加载界面 / 扫描库会把大量页面和
+/// 缓存留在物理内存里，窗口可见时不会像最小化那样主动交还。这里在启动后静置几秒，
+/// 临时把 WebView2 调到 LOW 档位释放缓存，再回收整棵进程树工作集；等首次扫描彻底
+/// 结束（约半分钟）再补收一次，避免扫描期间新调入的页又留在内存里。
+pub fn trim_after_startup<R: Runtime>(app: &tauri::AppHandle<R>) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for delay in [8u64, 35] {
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+            if HIDDEN.load(Ordering::SeqCst) {
+                // 已经隐藏/最小化时走 on_window_hidden 的回收流程
+                continue;
+            }
+            set_target_level(&app, true);
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            if HIDDEN.load(Ordering::SeqCst) {
+                continue;
+            }
+            let trimmed = crate::commands::trim_working_set();
+            set_target_level(&app, false);
+            crate::logs::info(
+                "memory",
+                format!("启动空闲后已回收 {trimmed} 个进程的工作集"),
+            );
+        }
+    });
+}
+
 /// 主窗口回到前台：恢复 WebView2 的正常内存档位。
 pub fn on_window_shown<R: Runtime>(app: &tauri::AppHandle<R>) {
     if !HIDDEN.swap(false, Ordering::SeqCst) {

@@ -92,6 +92,8 @@ const {
 } = useLibrary();
 
 const { viewMode, viewModes, setViewMode } = usePrefs();
+/** 大图 / 小卡片都算卡片模式：卡片模式下不提供勾选，批量操作只作用于单卡或整库 */
+const isCardMode = computed(() => viewMode.value !== "list");
 const { detect: detectConflicts, running: conflictsRunning } = useConflicts();
 const showWarnings = ref(false);
 /** MOD 清单弹窗（多套清单 + 二维码分享） */
@@ -1299,14 +1301,14 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
   menu.value = { x: event.clientX, y: event.clientY, items };
 }
 
-/** 卡片右键：先把选择对齐到这张卡，再弹同一套菜单 */
+/** 卡片右键：只对当前这张卡弹菜单，卡片模式不写入勾选状态 */
 function onCardMenu(mod: ModEntry, event: MouseEvent) {
-  if (!selected.value.includes(mod.fileName)) selected.value = [mod.fileName];
   openRowMenu(mod, event);
 }
 
-/** 卡片 Ctrl+点击：切换单张 */
+/** 卡片 Ctrl+点击：卡片模式不提供多选，直接忽略 */
 function onCardPick(mod: ModEntry) {
+  if (isCardMode.value) return;
   selected.value = selected.value.includes(mod.fileName)
     ? selected.value.filter((f) => f !== mod.fileName)
     : [...selected.value, mod.fileName];
@@ -1623,9 +1625,12 @@ watch(sort, (value) => {
   if (value !== "priority") orderEditing.value = false;
 });
 
-/** 编辑要一行一行地挪，切到卡片就没得挪了 */
+/** 编辑要一行一行地挪，切到卡片就没得挪了；勾选也只属于列表模式 */
 watch(viewMode, (value) => {
-  if (value !== "list") orderEditing.value = false;
+  if (value !== "list") {
+    orderEditing.value = false;
+    selected.value = [];
+  }
 });
 
 /**
@@ -1853,6 +1858,7 @@ function deleteMenuItems(files: string[]): ContextMenuItem[] {
 
 /** 工具栏「删除选中」：先选回收站还是彻底删除，选择落在按钮下方 */
 function openBatchDelete(event: MouseEvent) {
+  if (isCardMode.value) return;
   const files = [...selected.value];
   if (!files.length) return;
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
@@ -2141,12 +2147,14 @@ function openBatchDelete(event: MouseEvent) {
 
         <button
           class="btn btn-sm del-many"
-          :class="{ on: selected.length > 0 }"
-          :disabled="!selected.length"
+          :class="{ on: !isCardMode && selected.length > 0 }"
+          :disabled="isCardMode || !selected.length"
           :title="
-            selected.length
-              ? `删除勾中的 ${selected.length} 个 MOD：可选移入回收站或彻底删除`
-              : '先勾选要删除的 MOD（Ctrl 点击多选、Shift 连选）'
+            isCardMode
+              ? '卡片模式不支持勾选，切回列表视图后再批量删除'
+              : selected.length
+                ? `删除勾中的 ${selected.length} 个 MOD：可选移入回收站或彻底删除`
+                : '先勾选要删除的 MOD（Ctrl 点击多选、Shift 连选）'
           "
           @click="openBatchDelete"
         >
@@ -2156,7 +2164,7 @@ function openBatchDelete(event: MouseEvent) {
 
         <button
           class="btn btn-sm"
-          :class="{ on: selected.length > 0 }"
+          :class="{ on: !isCardMode && selected.length > 0 }"
           :disabled="!activeLibrary || !bulkDisabledCount"
           :title="
             selected.length
@@ -2170,7 +2178,7 @@ function openBatchDelete(event: MouseEvent) {
         </button>
         <button
           class="btn btn-sm"
-          :class="{ on: selected.length > 0 }"
+          :class="{ on: !isCardMode && selected.length > 0 }"
           :disabled="!activeLibrary || !bulkEnabledCount"
           :title="
             selected.length
@@ -2348,7 +2356,7 @@ function openBatchDelete(event: MouseEvent) {
               :size="viewMode === 'thumb' ? 'sm' : 'md'"
               :static="gridVirtual"
               :busy="isBusy(mod.fileName)"
-              :picked="selected.includes(mod.fileName)"
+              :picked="!isCardMode && selected.includes(mod.fileName)"
               :drag-names="dragNamesOf(mod)"
               @toggle="emit('toggle', mod)"
               @open="emit('open-detail', mod)"

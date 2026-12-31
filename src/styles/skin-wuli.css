@@ -532,15 +532,67 @@
  * 各页自己的 `.view`（或 `.view-inner`、下载页的 `.head`）留白在雾璃下统一收掉，
  * 卡片四边离窗口都是 25px。
  */
+/*
+ * 投影留白：卡片四边本体照旧离窗口 25px，但 .main 与每页的 .view 都把
+ * 「裁剪盒」向这圈 25px 留白外扩，让 --shadow-md（0 10px 26px，向下可见约 27px、
+ * 左右约 17px）能画完再被窗口边缘收住，而不是在 25px 处一刀切断。
+ *
+ * .main：外边距 25px 拆成「外边距 7px + 内边距 18px（下沿 25px）」，内容区位置
+ * 完全不变；.view：负外边距 -18/-18/-25 + 等量内边距、高度补回 43px，内容区
+ * 尺寸与位置同样不变，只是滚动口的padding-box 向外扩了一圈。溢出仍由 .main 兜底
+ * 裁住（padding-box 正好贴到窗口边缘），不需要 overflow: visible。
+ * 滚动条会随滚动口外移到离窗口 7px，比原来贴内容区边缘更靠外，位置全站统一。
+ */
+/*
+ * 投影留白：卡片四边本体照旧离窗口 25px，但 .main 与每页的 .view 都把
+ * 「裁剪盒」向留白外扩，让 --shadow-md（0 10px 26px，向下可见约 27px、左右约 17px）
+ * 能画完再被窗口边缘收住，而不是在 25px 处一刀切断。
+ *
+ * .main：左右/上 25px 拆成「外边距 7px + 内边距 18px」，下沿 25px 全部作为内边距，
+ * 内容区位置完全不变，裁剪盒贴到窗口边缘。
+ * .view：只向左右、下方外扩（负外边距 -18 / -25 + 等量内边距，高度补回 25px），
+ * 内容区尺寸与位置同样不变；顶部不外扩，滚动时内容仍整齐地裁在标题栏下方 25px 处。
+ */
 [data-skin="wuli"] #app .main {
-  margin: 25px;
-  height: calc(100% - 50px);
+  margin: 7px 7px 0;
+  padding: 18px 18px 25px;
+  height: calc(100% - 7px);
 }
 
 /* 滚动条槽常驻会让卡片又往左缩 10px，留白就对不齐了 */
 [data-skin="wuli"] #app .main .view {
   scrollbar-gutter: auto;
   padding: 0;
+}
+
+/* 页面级滚动口（及不滚动页面的裁剪盒）向留白外扩：内容仍在 25px 处，投影可画到留白里 */
+[data-skin="wuli"] #app .main > .page > .view {
+  margin: 0 -18px -25px;
+  padding: 0 18px 25px;
+  height: calc(100% + 25px);
+  width: auto;
+}
+
+/*
+ * 切页过渡时 .page 会变成 position: absolute; inset: 0，绝对定位的包含块是
+ * .main 的 padding-box（包含上面外扩的内边距）。不校正的话过渡期间页面会比
+ * 静止时大一圈（左右各 18px、底部 25px），卡片看起来先放大再缩回。
+ * 这里把过渡层重新对齐到 .main 的内容区。
+ */
+[data-skin="wuli"] #app .main > .page.page-enter-active,
+[data-skin="wuli"] #app .main > .page.page-leave-active {
+  top: 18px;
+  right: 18px;
+  bottom: 25px;
+  left: 18px;
+  /* .page 基础样式是 height: 100%，绝对定位时它会按 .main 的 padding-box 算高，
+     把 bottom: 25px 顶掉、页面比静止时高 43px；这里交回 top/bottom 决定高度 */
+  height: auto;
+}
+
+[data-skin="wuli"] #app .main.main-settings > .page.page-enter-active,
+[data-skin="wuli"] #app .main.main-settings > .page.page-leave-active {
+  top: 0;
 }
 
 /*
@@ -550,8 +602,9 @@
  * 顶部静止时位置不变，一滚起来卡片和左侧目录就贴到标题栏下沿。
  */
 [data-skin="wuli"] #app .main.main-settings {
-  margin-top: 0;
-  height: calc(100% - 25px);
+  margin: 0 7px 0;
+  padding: 0 18px 25px;
+  height: 100%;
 }
 
 [data-skin="wuli"] #app .main.main-settings .view > .head {
@@ -589,8 +642,8 @@
 }
 
 [data-skin="wuli"] #app .main .dl-view .task-scroll {
-  margin: -12px 0 0 -12px;
-  padding: 12px 0 22px 12px;
+  margin: -12px -18px 0 -12px;
+  padding: 12px 18px 25px 12px;
 }
 
 /*
@@ -970,45 +1023,47 @@
 }
 
 /*
- * 工坊浏览页：左栏标签、筛选条、列表卡三张玻璃卡贴满 .view 四边，而
- * .main → .view → .browse-pane → .browse 这一路都是 overflow: hidden，
- * --shadow-md（0 10px 26px 主色 14%）的投影在卡片边缘被一刀切掉：
- * 卡片缝隙里堆着阴影、外沿却干干净净，左下角 / 右侧还露出硬边。
- *
- * 裁剪本来只该由内部滚动容器（.results / .rail-scroll）负责，这里把外层放开，
- * 让投影画进 .main 四周的 25px 留白里自然衰减。只在 browse-fit 状态下生效，
- * 切到解析页签即恢复原样（解析页卡片是整页滚动，体积正常，不受影响）。
- *
- * .main 的那条还要限定「工坊页当前可见」：切到别的页时工坊的 .page 只是
- * display: none 藏起来，.view.browse-fit 仍在 DOM 里，不排除掉的话首页 / 下载页
- * 的 .main 也会被一起放开裁剪，其它页的溢出就漏出来了。
+ * MOD 库卡片网格：卡片实际滚在 .list-area > .list-body.scrolls 里，外层的
+ * overflow: hidden 会把滚动口限制在玻璃卡内。这里把这两层的横向裁剪口往
+ * 窗口留白里各借 18px，纵向不借（上下紧挨工具条和卡片底边，借了会让滚动中的
+ * 卡片压到工具条上），改为在滚动容器内部留出上下内边距：
+ *   - 顶部 8px：第一行卡片的顶投影（约 7px）有地方落；
+ *   - 底部 25px：滚到底时最后一行卡片的下投影（约 27px）基本画完。
+ * 左右内边距补齐后，网格左缘和卡片宽度保持原位（右侧多还回 3px 补偿滚动条槽）。
  */
-[data-skin="wuli"] #app .main:has(> .page:not([style*="display: none"]) .view.browse-fit),
-[data-skin="wuli"] #app .view.browse-fit,
+[data-skin="wuli"] #app .list-area:has(> .list-body.scrolls) {
+  overflow: visible;
+}
+
+[data-skin="wuli"] #app .list-body.scrolls {
+  margin: 0 -18px;
+  padding: 8px 21px 25px 18px;
+}
+
+/*
+ * 工坊浏览页：标签栏、筛选条、列表三张玻璃卡贴满 .view 四边，原先 .main →
+ * .view → .browse-pane → .browse 一路 overflow: hidden，投影在卡片边缘被一刀切。
+ * .view 的裁剪盒现在已向留白外扩，这里只需把中间两层放开，让三张卡的投影画进
+ * .view 的外扩区。
+ */
 [data-skin="wuli"] #app .view.browse-fit > .browse-pane,
 [data-skin="wuli"] #app .view.browse-fit .browse {
   overflow: visible;
 }
 
 /*
- * 首页：三张 .card（游戏状态 / 版本 / Steam）都带 --shadow-md（0 10px 26px）。
- * 雾璃下 .view 的内边距被清零、它自己又是整页的滚动容器，滚动口正好压在卡片外沿上：
- * 投影一离开卡片左 / 右侧就被裁断，底角只剩一块直上直下的直角阴影（页面外侧那圈
- * 25px 留白反而干干净净）。
- *
- * 把首页 .view 的滚动口向留白里左右各借 18px：负外边距 + 等量内边距，卡片本体位置
- * 不变（左右仍离窗口 25px），投影在 18px 里衰减到看不见；再把首页可见时的 .main
- * 放开 overflow，让这 18px 真正落在 .main 的留白里而不是被它裁掉。
- * .main 同样限定「首页当前可见」：切到其它页时首页只是 display: none 藏起来，
- * .view.home-view 仍在 DOM 里，不排除掉的话会顺带放开别的页面的裁剪。
+ * 工坊浏览的卡片区（.results）自己滚动，原本左右只有 3px 内边距，滚动条槽
+ * （both-edges 各 10px）又不算在可绘制区域里，卡片 --shadow-md 的左右约 17px /
+ * 底部约 27px 会在滚动口边缘被裁。
+ * 横向向两侧各借 14px，左右内边距加到 17px：内边距正好容下 17px 的左右投影，
+ * 内容（10px 滚动条槽 + 17px 内边距 - 14px 负外边距）仍从原来的位置开始、宽度不变；
+ * 底部内边距加到 28px 给最后一行留投影；列表卡本身放开裁剪。
  */
-[data-skin="wuli"] #app .main:has(> .page:not([style*="display: none"]) .view.home-view) {
+[data-skin="wuli"] #app .view.browse-fit .list-card {
   overflow: visible;
 }
 
-[data-skin="wuli"] #app .view.home-view {
-  margin-left: -18px;
-  margin-right: -18px;
-  padding-left: 18px;
-  padding-right: 18px;
+[data-skin="wuli"] #app .view.browse-fit .results {
+  margin: 0 -14px;
+  padding: 13px 17px 28px;
 }

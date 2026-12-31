@@ -609,6 +609,10 @@ pub struct Settings {
     /// `latest.json` 的地址；留空时用内置默认（GitHub 原始线路，失败自动回退中转）
     #[serde(default = "default_update_url")]
     pub update_url: String,
+    /// 更新线路：空 = 自动（原始线路优先，失败依次回退中转）；否则是某条线路的
+    /// id（`direct` / 中转域名如 `gh-proxy.com` / `jsdelivr` / `custom`），只用那一条
+    #[serde(default)]
+    pub update_line: String,
     /// 打开 / 关闭调试窗口的快捷键（默认 `Ctrl+F12`）
     ///
     /// 只在程序窗口有焦点时生效——不注册成系统级全局热键，免得在别的游戏／
@@ -702,6 +706,7 @@ impl Default for Settings {
             update_channel: default_update_channel(),
             auto_check_update: true,
             update_url: default_update_url(),
+            update_line: String::new(),
             last_scan_at: None,
             last_scan_count: None,
             window_state: None,
@@ -1210,6 +1215,20 @@ impl Settings {
         } else {
             raw.to_string()
         }
+    }
+
+    /// 手工指定的更新线路 id；没指定或值不合法（非法字符 / 过长）时返回 None → 自动
+    pub fn update_line(&self) -> Option<String> {
+        let raw = self.update_line.trim().to_ascii_lowercase();
+        if raw.is_empty()
+            || raw.len() > 64
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        Some(raw)
     }
 
     /// 「安装到游戏」的方式；值不合法时按默认处理，不会让整个配置反序列化失败。

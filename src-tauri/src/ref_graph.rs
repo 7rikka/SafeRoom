@@ -946,6 +946,41 @@ fn script_images(data: &[u8]) -> Vec<String> {
     out
 }
 
+/// 喷漆包清单 `scripts/sprays_manifest.txt` 里的贴图文件名（只写 `Foot_01.vtf`，
+/// 不带目录）。它们实际落在 `materials/vgui/logos/` 下，游戏靠这份清单把贴图登记进
+/// 喷漆菜单——清单就是它们的入口，不能被当成「没人引用的冗余文件」。
+fn spray_manifest_files(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data);
+    let mut out = Vec::new();
+    for (tok, quoted) in vmt_tokens(&text) {
+        if !quoted {
+            continue;
+        }
+        let v = crate::qc::normalize(tok.trim());
+        if v.ends_with(".vtf") || v.ends_with(".vmt") {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// 喷漆清单里的文件名 → `materials/vgui/logos/` 下的 vmt/vtf 候选（优先 vmt，
+/// 这样 vmt 自己指向 vtf 的边也能让贴图跟着活过来；没 vmt 时直接落到 vtf）。
+fn spray_manifest_candidates(name: &str) -> Vec<String> {
+    let base = if name.starts_with("materials/") {
+        name.to_string()
+    } else if name.starts_with("vgui/") {
+        format!("materials/{name}")
+    } else {
+        format!("materials/vgui/logos/{name}")
+    };
+    let stem = base
+        .strip_suffix(".vmt")
+        .or_else(|| base.strip_suffix(".vtf"))
+        .unwrap_or(&base);
+    vec![format!("{stem}.vmt"), format!("{stem}.vtf")]
+}
+
 /// 一个图片名可能落在哪些路径上（按优先级）。引擎先在 `materials/vgui/` 找，
 /// `hud/xxx` 这种再套一层 `hud/`。
 fn image_candidates(name: &str) -> Vec<String> {
@@ -2160,6 +2195,17 @@ pub fn build_packs(packs: &[(String, &VpkArchive)]) -> Built {
                     for name in script_images(&data) {
                         push_best(&mut edges, &key, &image_candidates(&name), RefKind::ScriptPath, &path_map);
                     }
+                    if key == "scripts/sprays_manifest.txt" {
+                        for name in spray_manifest_files(&data) {
+                            push_best(
+                                &mut edges,
+                                &key,
+                                &spray_manifest_candidates(&name),
+                                RefKind::ScriptPath,
+                                &path_map,
+                            );
+                        }
+                    }
                 }
                 "pcf" => {
                     for mat in pcf_materials(&data) {
@@ -3313,6 +3359,37 @@ mod tests {
         // 投影只留本包文件
         assert!(ga.files.iter().all(|f| f.part.as_deref() == Some("a.vpk")));
         assert!(!ga.files.iter().any(|f| f.key == "sound/weapons/test_hit.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spray_manifest_marks_vgui_logos_live() {
+        use crate::l4d2::vpk::fixtures::build_vpk;
+
+        let manifest = b"sprays_manifest\n{\n        \"Foot_01\"    \"Foot_01.vtf\"\n        \"Foot_02\"    \"Foot_02.vtf\"\n}\n";
+        let vmt = b"\"UnlitGeneric\"\n{\n\t\"$basetexture\"\t\"vgui/logos/Foot_01\"\n}\n";
+        let vmt2 = b"\"UnlitGeneric\"\n{\n\t\"$basetexture\"\t\"vgui/logos/Foot_02\"\n}\n";
+        let data = build_vpk(&[
+            ("txt", "scripts", "sprays_manifest", manifest.as_slice()),
+            ("vmt", "materials/vgui/logos", "foot_01", vmt.as_slice()),
+            ("vtf", "materials/vgui/logos", "foot_01", b"VTF\0".as_slice()),
+            ("vmt", "materials/vgui/logos", "foot_02", vmt2.as_slice()),
+            ("vtf", "materials/vgui/logos", "foot_02", b"VTF\0".as_slice()),
+        ]);
+        let dir = std::env::temp_dir().join("saferoom_refgraph_spray_manifest_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spray.vpk");
+        std::fs::write(&path, data).unwrap();
+        let vpk = VpkArchive::open(&path).unwrap();
+        let graph = build(&vpk);
+        assert!(graph.redundant.is_empty(), "喷漆清单点名的材质不该算冗余：{:?}", graph.redundant);
+        let vmt_file = graph.files.iter().find(|f| f.key == "materials/vgui/logos/foot_01.vmt").unwrap();
+        assert_eq!(vmt_file.referenced, 1);
+        assert!(!vmt_file.redundant);
+        let vtf_file = graph.files.iter().find(|f| f.key == "materials/vgui/logos/foot_01.vtf").unwrap();
+        assert_eq!(vtf_file.referenced, 1);
+        assert!(!vtf_file.redundant);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

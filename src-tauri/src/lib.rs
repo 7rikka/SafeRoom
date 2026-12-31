@@ -483,6 +483,8 @@ pub fn run_with(initial: Option<String>) {
             if let Err(e) = tray::setup(&handle) {
                 logs::warn("tray", format!("托盘图标创建失败：{e}"));
             }
+            // 启动后空闲时回收一次 WebView2 / 自身工作集，降低常驻内存显示
+            memory::trim_after_startup(&handle);
             // 提醒小窗不预建：真要弹第一条提醒时再在主线程建（见 `notify::request_window`），
             // 省下一整套藏着不用的 WebView2 渲染进程
             // 节点优选：只在用户开着开关、缓存过期时才联网测速。
@@ -771,6 +773,7 @@ pub fn run_with(initial: Option<String>) {
             commands::update_download,
             commands::update_install,
             commands::update_settings_set,
+            commands::update_probe_lines,
             commands::debug_shortcut_set,
             commands::debug_logs,
             commands::debug_clear,

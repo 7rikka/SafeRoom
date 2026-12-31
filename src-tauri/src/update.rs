@@ -70,31 +70,102 @@ pub const GITHUB_MIRRORS: [&str; 4] = [
 pub const CHANNELS: [&str; 2] = ["stable", "beta"];
 const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// 给定一个 GitHub 原始地址，按优先级列出候选线路：原始线路 → 各中转。
+/// 一条更新线路：GitHub 原始地址、某个中转、jsDelivr 兜底或用户自填的自定义地址。
 ///
-/// - 不是 GitHub 的地址（用户在设置里填的自定义静态站）原样返回一条，不套中转；
+/// 前端的「更新线路」列表直接拿这个结构渲染；`id` 是稳定标识，设置里手工指定的
+/// 线路就记它（`direct` / 中转域名 / `jsdelivr` / `custom`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLine {
+    pub id: String,
+    pub label: String,
+    /// `direct` / `mirror` / `jsdelivr` / `custom`
+    pub kind: String,
+    pub url: String,
+}
+
+/// 中转的前缀 → 线路 id：「https://gh-proxy.com/」→「gh-proxy.com」
+fn mirror_id(mirror: &str) -> String {
+    mirror
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// 给定一个 GitHub 原始地址，按优先级列出候选线路：原始线路 → 各中转 → jsDelivr。
+///
+/// - 不是 GitHub 的地址（用户在设置里填的自定义静态站）只有一条 `custom`，不套中转；
 /// - 中转是「把完整 URL 拼在前面」的形式，`raw.githubusercontent.com` 的清单和
 ///   `github.com` 的 Release 附件都认；
 /// - jsDelivr 只能取仓库文件、取不到 Release 附件，而且缓存较久，所以只给清单
 ///   地址追加一条当最后兜底。重复地址会去掉，保持首次出现的顺序。
-pub fn candidate_urls(primary: &str) -> Vec<String> {
+pub fn candidate_lines(primary: &str) -> Vec<UpdateLine> {
     let primary = primary.trim();
-    let mut urls = vec![primary.to_string()];
     if !is_github_url(primary) {
-        return urls;
+        return vec![UpdateLine {
+            id: "custom".to_string(),
+            label: "自定义地址".to_string(),
+            kind: "custom".to_string(),
+            url: primary.to_string(),
+        }];
     }
+    let mut lines = vec![UpdateLine {
+        id: "direct".to_string(),
+        label: "GitHub 原始线路".to_string(),
+        kind: "direct".to_string(),
+        url: primary.to_string(),
+    }];
     for mirror in GITHUB_MIRRORS {
         let wrapped = format!("{mirror}{primary}");
-        if !urls.contains(&wrapped) {
-            urls.push(wrapped);
+        if lines.iter().any(|l| l.url == wrapped) {
+            continue;
         }
+        let id = mirror_id(mirror);
+        lines.push(UpdateLine {
+            label: format!("{id} 中转"),
+            id,
+            kind: "mirror".to_string(),
+            url: wrapped,
+        });
     }
     if let Some(jsdelivr) = jsdelivr_url(primary) {
-        if !urls.contains(&jsdelivr) {
-            urls.push(jsdelivr);
+        if !lines.iter().any(|l| l.url == jsdelivr) {
+            lines.push(UpdateLine {
+                id: "jsdelivr".to_string(),
+                label: "jsDelivr 加速（仅清单文件）".to_string(),
+                kind: "jsdelivr".to_string(),
+                url: jsdelivr,
+            });
         }
     }
-    urls
+    lines
+}
+
+/// 候选线路的 URL 列表（`candidate_lines` 去掉元信息）。
+pub fn candidate_urls(primary: &str) -> Vec<String> {
+    candidate_lines(primary).into_iter().map(|l| l.url).collect()
+}
+
+/// 按用户在「更新线路」里手工指定的 id 挑线路。
+///
+/// 指定的线路存在就只用那一条（不再偷偷回退到别的线路，用户选了哪条就是哪条，
+/// 失败时错误信息里能看到具体原因）；没指定、id 认不出、或这条线路不适用于
+/// 当前资源（例如安装包下载没有 jsDelivr）时退回全部线路，按原有顺序自动回退。
+fn select_lines(lines: Vec<UpdateLine>, selected: Option<&str>) -> Vec<UpdateLine> {
+    let wanted = selected
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if wanted.is_empty() {
+        return lines;
+    }
+    let picked: Vec<UpdateLine> = lines.iter().filter(|l| l.id == wanted).cloned().collect();
+    if picked.is_empty() {
+        lines
+    } else {
+        picked
+    }
 }
 
 /// 只有 GitHub 的地址才派生中转：仓库文件（raw）或 Release 附件（github.com）。
@@ -224,16 +295,26 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 /// 查一次更新。`current` 是当前程序版本（来自 tauri 的 package 版本）。
 ///
-/// 按 `candidate_urls` 的顺序逐条尝试：原始 GitHub 线路先试，失败再依次走中转；
-/// 拿到第一份能解析的清单就返回。只填了一条的自定义地址不会套中转。
-pub fn check(url: &str, channel: &str, proxy: Option<&str>, current: &str) -> AppResult<UpdateCheck> {
+/// 默认按 `candidate_lines` 的顺序逐条尝试：原始 GitHub 线路先试，失败再依次走
+/// 中转；`line` 是用户在设置里手工指定的线路 id，给了就只用那一条。拿到第一份
+/// 能解析的清单就返回。只填了一条的自定义地址不会套中转。
+pub fn check(
+    url: &str,
+    channel: &str,
+    proxy: Option<&str>,
+    current: &str,
+    line: Option<&str>,
+) -> AppResult<UpdateCheck> {
     let channel = if CHANNELS.contains(&channel) {
         channel.to_string()
     } else {
         "stable".to_string()
     };
     let agent = agent(proxy)?;
-    let candidates = candidate_urls(url);
+    let candidates: Vec<String> = select_lines(candidate_lines(url), line)
+        .into_iter()
+        .map(|l| l.url)
+        .collect();
     if candidates.len() == 1 {
         return fetch_latest(&agent, &candidates[0], &channel, current);
     }
@@ -322,14 +403,15 @@ pub fn parse_latest(text: &str, channel: &str, current: &str) -> AppResult<Updat
 /// `sha256` 为空一律拒绝：没有摘要就没法确认「下到的确实是发布者那份」，装了等于
 /// 盲目信任中间链路。宁可让用户看到一句明确的错误，也不要静默装一个来路不明的东西。
 ///
-/// 下载地址同样按 `candidate_urls` 生成候选：GitHub Release 原始地址先试，连不上
-/// 或者下回来的内容校验不过，就换下一条中转重下。每条线路都按同一份 sha256 校验，
-/// 中转换不掉安装包。
+/// 下载地址同样按 `candidate_lines` 生成候选：GitHub Release 原始地址先试，连不上
+/// 或者下回来的内容校验不过，就换下一条中转重下；用户手工指定了线路（`line`）时
+/// 只走那一条。每条线路都按同一份 sha256 校验，中转换不掉安装包。
 pub fn download(
     url: &str,
     sha256: Option<&str>,
     out_dir: &std::path::Path,
     proxy: Option<&str>,
+    line: Option<&str>,
     mut on_progress: impl FnMut(&str, u64, u64),
 ) -> AppResult<PathBuf> {
     let expected = sha256
@@ -363,7 +445,10 @@ pub fn download(
     prune_old_installers(out_dir, &target);
 
     let agent = agent(proxy)?;
-    let candidates = candidate_urls(url);
+    let candidates: Vec<String> = select_lines(candidate_lines(url), line)
+        .into_iter()
+        .map(|l| l.url)
+        .collect();
     if candidates.len() == 1 {
         return download_once(&agent, &candidates[0], &expected, &target, &mut on_progress)
             .map(|()| target);
@@ -519,6 +604,122 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
+/* ---------------- 更新线路探测（设置页「更新线路」列表） ---------------- */
+
+/// 一条线路的探测结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineProbe {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub url: String,
+    /// 能不能拿到并解析出合法的最新清单
+    pub ok: bool,
+    /// HTTP 状态码；连不上（超时 / DNS 失败等）时没有
+    pub status: Option<u16>,
+    /// 耗时（毫秒）
+    pub ms: u64,
+    /// 失败原因（给界面直接显示）
+    pub error: Option<String>,
+}
+
+/// 并行探测每条线路能不能拿到 `latest.json`，返回顺序与 `candidate_lines` 一致。
+///
+/// 每条线路各起一个线程、超时压到几秒：全部失败时最坏也就等一个超时周期，
+/// 不会 6 条串行各等 10 秒。探测本身不改任何设置，失败也不影响之后的检查/下载。
+pub fn probe(primary: &str, proxy: Option<&str>) -> Vec<LineProbe> {
+    let lines = candidate_lines(primary);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = lines
+            .iter()
+            .cloned()
+            .map(|line| {
+                let proxy = proxy.map(str::to_string);
+                scope.spawn(move || probe_one(&line, proxy.as_deref()))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .zip(lines)
+            .map(|(handle, line)| match handle.join() {
+                Ok(result) => result,
+                Err(_) => LineProbe {
+                    id: line.id,
+                    label: line.label,
+                    kind: line.kind,
+                    url: line.url,
+                    ok: false,
+                    status: None,
+                    ms: 0,
+                    error: Some("探测线程异常".to_string()),
+                },
+            })
+            .collect()
+    })
+}
+
+/// 探测用的 agent：和 `agent` 用同一套代理规则，但超时短得多（列表要能及时刷新）。
+fn probe_agent(proxy: Option<&str>) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_global(Some(Duration::from_secs(8)))
+        .user_agent(crate::ua::USER_AGENT);
+    if let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = ureq::Proxy::new(raw) {
+            builder = builder.proxy(Some(parsed));
+        }
+    }
+    ureq::Agent::new_with_config(builder.build())
+}
+
+/// 探测单条线路：GET 一次清单，要求 HTTP 2xx 且内容能按 `latest.json` 解析。
+fn probe_one(line: &UpdateLine, proxy: Option<&str>) -> LineProbe {
+    let started = Instant::now();
+    let mut out = LineProbe {
+        id: line.id.clone(),
+        label: line.label.clone(),
+        kind: line.kind.clone(),
+        url: line.url.clone(),
+        ok: false,
+        status: None,
+        ms: 0,
+        error: None,
+    };
+    let agent = probe_agent(proxy);
+    match agent.get(&line.url).call() {
+        Ok(response) => {
+            out.status = Some(crate::netstat::status_code(&response));
+            let mut body = String::new();
+            // 只读前 2 MiB：清单就几 KB，异常的大响应不该把内存撑爆
+            let read = response
+                .into_body()
+                .into_reader()
+                .take(2 * 1024 * 1024)
+                .read_to_string(&mut body);
+            match read {
+                Ok(_) => match serde_json::from_str::<LatestFile>(&body) {
+                    Ok(_) => out.ok = true,
+                    Err(_) => out.error = Some("返回的内容不是有效的 latest.json".to_string()),
+                },
+                Err(err) => out.error = Some(format!("读响应失败：{err}")),
+            }
+        }
+        Err(err) => {
+            out.error = Some(match &err {
+                ureq::Error::StatusCode(404) => "404 找不到 latest.json".to_string(),
+                ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+                other => format!("连不上：{other}"),
+            });
+            if let ureq::Error::StatusCode(code) = err {
+                out.status = Some(code);
+            }
+        }
+    }
+    out.ms = started.elapsed().as_millis() as u64;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,10 +751,10 @@ mod tests {
     fn download_refuses_without_a_digest() {
         let dir = std::env::temp_dir().join(format!("saferoom-update-{}", std::process::id()));
         // 没有 sha256 就直接拒绝，连网络都不碰（url 是假的也不会走到请求）
-        let err = download("https://example.invalid/x.exe", None, &dir, None, |_, _, _| {})
+        let err = download("https://example.invalid/x.exe", None, &dir, None, None, |_, _, _| {})
             .unwrap_err();
         assert!(err.to_string().contains("sha256"), "{err}");
-        let err = download("https://example.invalid/x.exe", Some("   "), &dir, None, |_, _, _| {})
+        let err = download("https://example.invalid/x.exe", Some("   "), &dir, None, None, |_, _, _| {})
             .unwrap_err();
         assert!(err.to_string().contains("sha256"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
@@ -669,5 +870,59 @@ mod tests {
         // 路径段不齐 / 不是 raw 域名都不生成
         assert!(jsdelivr_url("https://raw.githubusercontent.com/7rikka/s/master").is_none());
         assert!(jsdelivr_url("https://github.com/7rikka/s/blob/master/latest.json").is_none());
+    }
+
+    #[test]
+    fn candidate_lines_have_stable_ids_matching_urls() {
+        let raw = "https://raw.githubusercontent.com/7rikka/s/master/latest.json";
+        let lines = candidate_lines(raw);
+        // 和 candidate_urls 是同一批地址、同一个顺序
+        let urls: Vec<String> = lines.iter().map(|l| l.url.clone()).collect();
+        assert_eq!(urls, candidate_urls(raw));
+        assert_eq!(lines[0].id, "direct");
+        assert_eq!(lines[0].kind, "direct");
+        assert_eq!(lines[1].id, "gh-proxy.com", "中转 id 取域名，不带上协议和斜杠");
+        assert_eq!(lines[1].kind, "mirror");
+        assert_eq!(lines.last().unwrap().id, "jsdelivr");
+        assert_eq!(lines.last().unwrap().kind, "jsdelivr");
+        // id 不重复，前端 v-for 的 key 才安全
+        let mut ids: Vec<&str> = lines.iter().map(|l| l.id.as_str()).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total);
+
+        // 自定义地址只有一条 custom
+        let custom = candidate_lines("https://example.com/a.json");
+        assert_eq!(custom.len(), 1);
+        assert_eq!(custom[0].id, "custom");
+        assert_eq!(custom[0].kind, "custom");
+    }
+
+    #[test]
+    fn select_lines_respects_manual_choice_and_falls_back() {
+        let raw = "https://raw.githubusercontent.com/7rikka/s/master/latest.json";
+        let lines = candidate_lines(raw);
+
+        // 手工指定某条中转：只用这一条
+        let picked = select_lines(lines.clone(), Some("ghproxy.net"));
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "ghproxy.net");
+        // 大小写 / 空白不敏感
+        let picked = select_lines(lines.clone(), Some("  DIRECT "));
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "direct");
+
+        // 没指定、空串、认不出的 id → 全部线路（自动回退）
+        assert_eq!(select_lines(lines.clone(), None).len(), lines.len());
+        assert_eq!(select_lines(lines.clone(), Some("")).len(), lines.len());
+        assert_eq!(select_lines(lines.clone(), Some("no-such-line")).len(), lines.len());
+
+        // 安装包下载没有 jsDelivr：手工选了它也不能变成空列表，退回全部线路按顺序试
+        let asset = "https://github.com/7rikka/s/releases/download/v0.1.0/x.exe";
+        let asset_lines = candidate_lines(asset);
+        assert!(asset_lines.iter().all(|l| l.id != "jsdelivr"));
+        let picked = select_lines(asset_lines.clone(), Some("jsdelivr"));
+        assert_eq!(picked.len(), asset_lines.len());
     }
 }

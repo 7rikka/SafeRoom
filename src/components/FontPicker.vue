@@ -2,9 +2,12 @@
 /**
  * 界面字体选择器：默认字体 + 系统已安装字体 + 导入的外部字体文件。
  *
- * - 系统字体列表由 Rust 侧 DirectWrite 枚举（中文名优先），进设置页时拉一次；
+ * - 系统字体列表由 Rust 侧 DirectWrite 枚举（中文名优先），但**默认不拉取**：
+ *   枚举本身要加载整套字体集合，拉回来之后每一项还要用各自的字体做预览（字体整形很贵），
+ *   只是进设置页看看没必要付这个开销，所以列表里只放一个「加载」按钮，点了才读；
  * - 每项按自己的字体渲染（「所见即所得」），所以一眼就能看出哪个好看；
- * - 导入的字体文件拷进配置目录 `fonts/`，列表里排在系统字体前面，可单独移除。
+ * - 导入的字体是本机配置目录里的少数几个文件，开销很小，仍然进页面就列出来，
+ *   排在系统字体前面，可单独移除；
  *
  * 列表是虚拟滚动的：系统字体有两百多项，每项又用各自不同的字体渲染，
  * 全部挂进 DOM 的话，字号缩放（`html { zoom }`）一变就要把这些文字全部重新整形，
@@ -30,7 +33,9 @@ const toast = useToast();
 
 const systemFonts = ref<string[]>([]);
 const customFonts = ref<CustomFont[]>([]);
-const loading = ref(true);
+/** 系统字体是否已经点过「加载」并读取成功 */
+const systemLoaded = ref(false);
+const loading = ref(false);
 const loadError = ref("");
 const query = ref("");
 const importing = ref(false);
@@ -102,7 +107,8 @@ type Row =
   | { kind: "group"; key: string; label: string; top: number; h: number }
   | { kind: "custom"; key: string; font: CustomFont; top: number; h: number }
   | { kind: "system"; key: string; name: string; top: number; h: number }
-  | { kind: "note"; key: string; text: string; spin?: boolean; top: number; h: number };
+  | { kind: "note"; key: string; text: string; spin?: boolean; top: number; h: number }
+  | { kind: "prompt"; key: string; text: string; action: string; top: number; h: number };
 
 const listEl = ref<HTMLDivElement | null>(null);
 const scrollTop = ref(0);
@@ -129,15 +135,34 @@ const virtualList = computed(() => {
     }
   }
 
-  rows.push({ kind: "group", key: "g:system", label: "系统已安装", top: y, h: ROW_GROUP });
+  const sysLabel = systemLoaded.value ? `系统已安装（${shownSystem.value.length}）` : "系统已安装";
+  rows.push({ kind: "group", key: "g:system", label: sysLabel, top: y, h: ROW_GROUP });
   y += ROW_GROUP;
 
-  if (loading.value) {
+  if (!systemLoaded.value && !loading.value) {
+    // 未点「加载」之前只占一行：说明 + 加载按钮（失败时同一个按钮变成「重试」）
+    rows.push({
+      kind: "prompt",
+      key: "p:system",
+      text: loadError.value
+        ? `读取系统字体失败：${loadError.value}`
+        : keyword.value
+          ? "搜索系统字体前需要先加载列表"
+          : "系统字体列表尚未加载",
+      action: loadError.value ? "重试" : "加载",
+      top: y,
+      h: ROW_NOTE,
+    });
+  } else if (loading.value) {
     rows.push({ kind: "note", key: "n:loading", text: "正在读取系统字体…", spin: true, top: y, h: ROW_NOTE });
-  } else if (loadError.value) {
-    rows.push({ kind: "note", key: "n:error", text: `读取系统字体失败：${loadError.value}`, top: y, h: ROW_NOTE });
   } else if (!shownSystem.value.length) {
-    rows.push({ kind: "note", key: "n:empty", text: `没有找到匹配「${query.value}」的字体`, top: y, h: ROW_NOTE });
+    rows.push({
+      kind: "note",
+      key: "n:empty",
+      text: keyword.value ? `没有找到匹配「${query.value}」的字体` : "没有读取到系统字体",
+      top: y,
+      h: ROW_NOTE,
+    });
   }
   for (const name of shownSystem.value) {
     rows.push({ kind: "system", key: `s:${name}`, name, top: y, h: ROW_ITEM });
@@ -203,6 +228,26 @@ async function loadCustomList() {
   }
 }
 
+/**
+ * 点「加载」才去枚举系统字体（DirectWrite 走一遍字体集合，耗时且吃内存）。
+ * 读成功后不再重复拉；失败时保留错误文案，按钮变「重试」。
+ */
+async function loadSystemFonts() {
+  if (loading.value) return;
+  loading.value = true;
+  loadError.value = "";
+  try {
+    const system = await api.listSystemFonts();
+    if (!alive) return;
+    systemFonts.value = system;
+    systemLoaded.value = true;
+  } catch (err) {
+    if (alive) loadError.value = toMessage(err);
+  } finally {
+    if (alive) loading.value = false;
+  }
+}
+
 onMounted(async () => {
   // 列表高度：内容不满 max-height 时是实际高度，用 ResizeObserver 跟着数据 / 缩放更新
   if (listEl.value) {
@@ -213,19 +258,8 @@ onMounted(async () => {
     resizeObs.observe(listEl.value);
   }
 
-  loading.value = true;
-  loadError.value = "";
-  try {
-    const [system, custom] = await Promise.all([api.listSystemFonts(), api.listCustomFonts()]);
-    if (!alive) return;
-    systemFonts.value = system;
-    customFonts.value = custom;
-    for (const f of custom) void previewCustom(f.file);
-  } catch (err) {
-    if (alive) loadError.value = toMessage(err);
-  } finally {
-    if (alive) loading.value = false;
-  }
+  // 只读导入字体（本地配置目录里通常就几个文件）；系统字体等用户点「加载」
+  await loadCustomList();
 });
 
 onBeforeUnmount(() => {
@@ -384,6 +418,14 @@ async function removeCustom(entry: CustomFont) {
             <Icon v-if="e.spin" name="refresh" :size="13" class="spin" />
             {{ e.text }}
           </p>
+
+          <div v-else-if="e.kind === 'prompt'" class="fp-prompt">
+            <span class="fp-prompt-text">{{ e.text }}</span>
+            <button type="button" class="fp-load" title="读取系统已安装的字体" @click="loadSystemFonts">
+              <Icon name="download" :size="12" />
+              {{ e.action }}
+            </button>
+          </div>
 
           <button
             v-else
@@ -637,6 +679,47 @@ async function removeCustom(entry: CustomFont) {
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+/* 系统字体未加载时的占位行：左边说明、右边「加载 / 重试」按钮 */
+.fp-prompt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 100%;
+  padding: 0 6px 0 9px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.fp-prompt-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.fp-load {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.fp-load:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .fp-row .fp-item {

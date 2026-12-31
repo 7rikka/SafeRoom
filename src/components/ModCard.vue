@@ -119,6 +119,8 @@ const fallbackStyle = computed<CSSProperties>(
 /** 取图失败的重试次数：下载刚结束那会儿磁盘和 IPC 都忙，失败一次不代表没图 */
 let retries = 0;
 let retryTimer: number | null = null;
+/** 当前这一次取图的取消句柄：卡片滚出视口 / 又发起新请求时把旧请求取消掉 */
+let requestAbort: AbortController | null = null;
 
 /**
  * 卡片离视口有多近。
@@ -138,15 +140,22 @@ async function loadImage() {
     image.value = null;
     return;
   }
+  // 上一次还没回来（比如刚切了完整显示 / 重新进入视口）就先取消，避免结果乱序覆盖
+  requestAbort?.abort();
+  const ctrl = new AbortController();
+  requestAbort = ctrl;
   loadingImage.value = true;
   try {
     // 列表用小缩略图（480×270 的磁盘缓存 + asset URL），不是原图 data URI；
     // 加闸口是因为一屏会同时进来几十张，全放开会把 CPU 顶满
-    image.value = await withThumbSlot(() =>
-      api.thumb(activeId.value ?? "", props.mod.fileName, wantFull.value),
+    image.value = await withThumbSlot(
+      () => api.thumb(activeId.value ?? "", props.mod.fileName, wantFull.value),
+      ctrl.signal,
     );
+    if (ctrl.signal.aborted) return;
     retries = 0;
   } catch {
+    if (ctrl.signal.aborted) return; // 取消不是失败：既不清图，也不重试
     image.value = null;
     // 失败一次就放弃的话，这张卡片会一直空着（文件名没变，没有别的触发点）
     if (retries < 2) {
@@ -154,11 +163,14 @@ async function loadImage() {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       retryTimer = window.setTimeout(() => {
         retryTimer = null;
-        void loadImage();
+        if (nearViewport.value) void loadImage();
       }, 1200);
     }
   } finally {
-    loadingImage.value = false;
+    if (requestAbort === ctrl) {
+      requestAbort = null;
+      loadingImage.value = false;
+    }
   }
 }
 
@@ -179,6 +191,10 @@ onMounted(() => {
           // 离屏不取图；已经加载的把 `<img>` 摘掉，解码后的位图交给 GC/Chromium 回收
           nearViewport.value = false;
           image.value = null;
+          // 取消还在排队的取图，别让滚过去的卡片把队列和后台日志刷满
+          requestAbort?.abort();
+          requestAbort = null;
+          loadingImage.value = false;
         }
       }
     },
@@ -214,6 +230,8 @@ watch(wantFull, () => {
 
 onBeforeUnmount(() => {
   if (retryTimer !== null) window.clearTimeout(retryTimer);
+  requestAbort?.abort();
+  requestAbort = null;
   viewObserver?.disconnect();
 });
 </script>
@@ -378,6 +396,7 @@ onBeforeUnmount(() => {
 
 .thumb {
   position: relative;
+  flex: 0 0 auto;
   aspect-ratio: 16 / 9;
   overflow: hidden;
   background: var(--thumb-bg);

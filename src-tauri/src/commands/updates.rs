@@ -327,6 +327,8 @@ pub struct UpdatePrefs {
     pub channel: String,
     pub auto_check: bool,
     pub url: String,
+    /// 手工指定的线路 id；空 = 自动选择
+    pub line: String,
 }
 
 fn update_prefs(settings: &Settings) -> UpdatePrefs {
@@ -334,16 +336,18 @@ fn update_prefs(settings: &Settings) -> UpdatePrefs {
         channel: settings.update_channel().to_string(),
         auto_check: settings.auto_check_update,
         url: settings.update_url(),
+        line: settings.update_line().unwrap_or_default(),
     }
 }
 
-/// 保存更新设置：三个字段都是可选的，只传改动的那个。
+/// 保存更新设置：四个字段都是可选的，只传改动的那个。
 #[tauri::command]
 pub fn update_settings_set(
     state: State<'_, AppState>,
     channel: Option<String>,
     auto: Option<bool>,
     url: Option<String>,
+    line: Option<String>,
 ) -> AppResult<UpdatePrefs> {
     let channel = channel.map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
         "beta" => "beta".to_string(),
@@ -353,6 +357,20 @@ pub fn update_settings_set(
         let trimmed = raw.trim().to_string();
         // 只收 http(s)：别让配置里塞进 file:// 之类的东西
         if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed
+        } else {
+            String::new()
+        }
+    });
+    // 线路 id 只允许小写字母数字和 . - _：认不出 / 不合法的一律当自动（空）
+    let line = line.map(|raw| {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let valid = !trimmed.is_empty()
+            && trimmed.len() <= 64
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_');
+        if valid {
             trimmed
         } else {
             String::new()
@@ -368,9 +386,26 @@ pub fn update_settings_set(
         if let Some(url) = url.clone() {
             s.update_url = url;
         }
+        if let Some(line) = line.clone() {
+            s.update_line = line;
+        }
     })?;
     let settings = state.settings()?;
     Ok(update_prefs(&settings))
+}
+
+/// 逐条探测更新线路的可用性：返回每条线路是否可用、HTTP 状态、耗时和失败原因。
+/// 后端并行请求（每条一个线程、超时 8 秒），不改设置，也不影响之后的检查/下载。
+#[tauri::command]
+pub async fn update_probe_lines(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<update::LineProbe>> {
+    let settings = state.settings()?;
+    let url = settings.update_url();
+    let proxy = settings.proxy_url();
+    tauri::async_runtime::spawn_blocking(move || update::probe(&url, proxy.as_deref()))
+        .await
+        .map_err(|e| AppError::other(format!("探测更新线路任务异常: {e}")))
 }
 
 /// 查一次更新。没新版本时返回的 `newer` 是 false，前端据此决定要不要弹窗。
@@ -380,9 +415,10 @@ pub async fn update_check(app: AppHandle, state: State<'_, AppState>) -> AppResu
     let url = settings.update_url();
     let channel = settings.update_channel().to_string();
     let proxy = settings.proxy_url();
+    let line = settings.update_line();
     let current = app.package_info().version.to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        update::check(&url, &channel, proxy.as_deref(), &current)
+        update::check(&url, &channel, proxy.as_deref(), &current, line.as_deref())
     })
     .await
     .map_err(|e| AppError::other(format!("检查更新任务异常: {e}")))?
@@ -398,6 +434,7 @@ pub async fn update_download(
 ) -> AppResult<String> {
     let settings = state.settings()?;
     let proxy = settings.proxy_url();
+    let line = settings.update_line();
     let config_dir = state
         .config_path()
         .parent()
@@ -406,7 +443,7 @@ pub async fn update_download(
     let out_dir = config_dir.join("updates");
     let handle = app.clone();
     let path = tauri::async_runtime::spawn_blocking(move || {
-        update::download(&url, sha256.as_deref(), &out_dir, proxy.as_deref(), |phase, done, total| {
+        update::download(&url, sha256.as_deref(), &out_dir, proxy.as_deref(), line.as_deref(), |phase, done, total| {
             let _ = handle.emit(
                 "update://progress",
                 update::UpdateProgress {

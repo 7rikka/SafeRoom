@@ -12,7 +12,7 @@ import { useToast } from "./useToast";
  * 甚至关掉弹窗，进度条也还在。
  */
 
-const prefs = ref<UpdatePrefs>({ channel: "stable", autoCheck: true, url: "" });
+const prefs = ref<UpdatePrefs>({ channel: "stable", autoCheck: true, url: "", line: "" });
 /** 查到的新版本；null = 没有 / 还没查 */
 const available = ref<UpdateCheck | null>(null);
 const checking = ref(false);
@@ -127,6 +127,7 @@ export function useUpdate() {
         channel: settings.updateChannel || "stable",
         autoCheck: settings.autoCheckUpdate ?? true,
         url: settings.updateUrl ?? "",
+        line: settings.updateLine ?? "",
       };
     }
     void ensureListener();
@@ -212,7 +213,7 @@ export function useUpdate() {
     phase.value = "idle";
   }
 
-  async function savePrefs(patch: { channel?: string; auto?: boolean; url?: string }) {
+  async function savePrefs(patch: { channel?: string; auto?: boolean; url?: string; line?: string }) {
     try {
       prefs.value = await api.updateSettingsSet(patch);
       return prefs.value;

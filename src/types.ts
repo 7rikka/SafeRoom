@@ -728,6 +728,8 @@ export interface Settings {
   autoCheckUpdate: boolean;
   /** latest.json 地址（留空用内置默认） */
   updateUrl: string;
+  /** 手工指定的更新线路 id；空 = 自动选择 */
+  updateLine: string;
 }
 
 /** 一条服务器屏蔽规则：命中就不出现在搜索结果里 */
@@ -1379,6 +1381,27 @@ export interface UpdatePrefs {
   channel: string;
   autoCheck: boolean;
   url: string;
+  /** 手工指定的线路 id；空 = 自动（按顺序回退） */
+  line: string;
+}
+
+/** 在线更新一条线路的探测结果（`update_probe_lines`） */
+export interface UpdateLineProbe {
+  /** 稳定 id：direct / 中转域名 / jsdelivr / custom */
+  id: string;
+  /** 界面显示名，例如「GitHub 原始线路」「gh-proxy.com 中转」 */
+  label: string;
+  /** direct / mirror / jsdelivr / custom */
+  kind: string;
+  url: string;
+  /** 能不能拿到并解析出合法的 latest.json */
+  ok: boolean;
+  /** HTTP 状态码；连不上时是 null */
+  status: number | null;
+  /** 耗时毫秒 */
+  ms: number;
+  /** 失败原因 */
+  error: string | null;
 }
 
 /** 下载安装包的进度（事件 `update://progress`） */

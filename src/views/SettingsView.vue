@@ -51,6 +51,7 @@ import type {
   NetCost,
   ProxyMode,
   SettingsAnchor,
+  UpdateLineProbe,
   VerifySteps,
 } from "@/types";
 import {
@@ -604,7 +605,6 @@ const {
   prefs: updatePrefs,
   available: updateAvailable,
   checking: updateChecking,
-  lastError: updateLastError,
   lastCheckedAt: updateLastCheckedAt,
   versionLabel,
   check: checkUpdate,
@@ -896,7 +896,62 @@ async function onSaveUpdateUrl() {
   editingUpdateUrl.value = false;
   updateUrlDraft.value = saved.url;
   toast.success(saved.url ? "更新地址已保存" : "已恢复默认更新地址");
+  // 地址变了，能用的线路也跟着变（自定义地址只有一条），重新测一遍
+  void probeUpdateLines();
 }
+
+/* ---- 更新线路：GitHub 原始线路 + 各中转 + jsDelivr，逐条显示可用性 ---- */
+
+const updateLines = ref<UpdateLineProbe[]>([]);
+const updateLinesProbing = ref(false);
+
+/** 当前手动指定那条线路的探测结果；选的是「自动」或列表里没有它时是 null */
+const pickedUpdateLine = computed(
+  () => updateLines.value.find((l) => l.id === updatePrefs.value.line) ?? null,
+);
+const pickedLineUnavailable = computed(
+  () => Boolean(pickedUpdateLine.value) && !pickedUpdateLine.value!.ok,
+);
+
+/**
+ * 探测每条线路能不能拿到 latest.json（后端并行请求，最坏等一个 8 秒超时）。
+ * 进入设置页测一次、点「重新测试」或改了更新地址后再测。
+ */
+async function probeUpdateLines() {
+  if (updateLinesProbing.value) return;
+  updateLinesProbing.value = true;
+  try {
+    updateLines.value = await api.updateProbeLines();
+    // 当前地址下已经没有手动指定的那条线路了（例如地址改成了自定义静态站）：
+    // 自动退回「自动选择」，不然界面上没有任何一行是选中的
+    const line = updatePrefs.value.line;
+    if (line && updateLines.value.length && !updateLines.value.some((l) => l.id === line)) {
+      await saveUpdatePrefs({ line: "" });
+    }
+  } catch (err) {
+    toast.error(`探测更新线路失败：${toMessage(err)}`);
+  } finally {
+    updateLinesProbing.value = false;
+  }
+}
+
+/** 手动指定某条线路；传空串 = 自动选择 */
+async function onPickUpdateLine(id: string) {
+  if (updatePrefs.value.line === id) return;
+  const saved = await saveUpdatePrefs({ line: id });
+  if (saved.line === id) {
+    if (id) {
+      const label = updateLines.value.find((l) => l.id === id)?.label ?? id;
+      toast.success(`已指定更新线路：${label}`);
+    } else {
+      toast.success("已切回自动选择线路");
+    }
+  }
+}
+
+onMounted(() => {
+  void probeUpdateLines();
+});
 
 const installModeHint = computed(
   () => INSTALL_MODES.find((m) => m.key === installMode.value)?.hint ?? "",
@@ -2407,7 +2462,8 @@ async function onSyncToSteam() {
             <FontPicker />
             <p class="note">
               选系统已安装的字体，或导入外部字体文件（ttf / otf / woff / woff2，会复制进配置目录的
-              <code class="mono">fonts</code> 文件夹，原文件不动）。列表里每一项都按自己的字体预览，点一下立刻生效；
+              <code class="mono">fonts</code> 文件夹，原文件不动）。系统字体列表默认不读取，省内存和启动开销，
+              点列表里的<strong>加载</strong>按钮才会枚举。列表里每一项都按自己的字体预览，点一下立刻生效；
               等宽字体（代码、路径）不受影响。
             </p>
           </div>
@@ -3472,11 +3528,7 @@ async function onSyncToSteam() {
               查到的版本会跟当前 v{{ appVersion || "0.0.1" }} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里
               的版本号带 <code class="mono">-beta</code> 后缀。
             </p>
-            <!-- 启动时的静默检查失败不弹 toast，但原因要留在这里，否则用户会以为「已经是最新」 -->
-            <p v-if="updateLastError" class="note warn">
-              上次检查没成功：{{ updateLastError }}
-            </p>
-            <p v-else-if="updateLastCheckedAt" class="note faint">
+            <p v-if="updateLastCheckedAt" class="note faint">
               上次检查：{{ formatCheckedAt(updateLastCheckedAt) }}
             </p>
           </div>
@@ -3497,7 +3549,71 @@ async function onSyncToSteam() {
             </div>
             <p class="note">
               填 latest.json 的完整地址（支持 http / https）。留空就用内置默认地址（GitHub
-              原始线路，连不上时自动回退到内置中转线路）。
+              原始线路，连不上时按下面「更新线路」的顺序自动回退中转）。
+            </p>
+          </div>
+
+          <div class="field">
+            <div class="ul-head">
+              <label class="label">更新线路</label>
+              <button class="btn btn-sm" :disabled="updateLinesProbing" @click="probeUpdateLines">
+                <Icon name="refresh" :size="12" :class="{ spin: updateLinesProbing }" />
+                {{ updateLinesProbing ? "测试中…" : "重新测试" }}
+              </button>
+            </div>
+            <div class="ul-list" role="radiogroup" aria-label="更新线路">
+              <button
+                type="button"
+                class="ul-item"
+                role="radio"
+                :aria-checked="!updatePrefs.line"
+                :class="{ active: !updatePrefs.line }"
+                @click="onPickUpdateLine('')"
+              >
+                <span class="ul-radio" aria-hidden="true"></span>
+                <span class="ul-main">
+                  <span class="ul-name">
+                    自动选择
+                    <span class="ul-tag">推荐</span>
+                  </span>
+                  <span class="ul-desc">
+                    按列表顺序逐条尝试：GitHub 原始线路 → 各中转 → jsDelivr，哪条通用哪条，失败自动换下一条
+                  </span>
+                </span>
+                <span class="ul-state auto">默认</span>
+              </button>
+
+              <button
+                v-for="l in updateLines"
+                :key="l.id"
+                type="button"
+                class="ul-item"
+                role="radio"
+                :aria-checked="updatePrefs.line === l.id"
+                :class="{ active: updatePrefs.line === l.id }"
+                :title="l.ok ? l.url : `${l.url}\n${l.error ?? ''}`"
+                @click="onPickUpdateLine(l.id)"
+              >
+                <span class="ul-radio" aria-hidden="true"></span>
+                <span class="ul-main">
+                  <span class="ul-name">{{ l.label }}</span>
+                  <span class="ul-desc">{{ l.ok ? l.url : l.error || l.url }}</span>
+                </span>
+                <span class="ul-state" :class="l.ok ? 'ok' : 'bad'">
+                  {{ l.ok ? `可用 · ${l.ms} ms` : "不可用" }}
+                </span>
+              </button>
+
+              <p v-if="!updateLines.length" class="ul-empty">
+                <Icon name="refresh" :size="13" :class="{ spin: updateLinesProbing }" />
+                {{ updateLinesProbing ? "正在逐条测试线路…" : "还没测过，点右上角「重新测试」看看各条线路通不通。" }}
+              </p>
+            </div>
+            <p v-if="pickedLineUnavailable" class="note warn">
+              手动指定的线路现在不可用（{{ pickedUpdateLine?.error || "请求失败" }}）：检查更新和下载都会失败，可以点「重新测试」或切回自动选择。
+            </p>
+            <p class="note">
+              每行的状态是刚刚逐个请求 latest.json 实测出来的（耗时以本机为准）。手动点选某条后，检查更新和下载安装包都只走这一条；选「自动选择」则按顺序逐条尝试、失败自动回退。jsDelivr 只能取清单文件，下载安装包时会自动改用其它线路。
             </p>
           </div>
         </div>
@@ -6285,6 +6401,144 @@ code.mono {
   border-style: dashed;
   border-color: var(--accent-line);
   color: var(--text);
+}
+
+/* ---------- 更新线路列表（原始线路 / 各中转 / jsDelivr） ---------- */
+
+.ul-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.ul-head .label {
+  margin-bottom: 0;
+}
+
+.ul-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ul-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.ul-item:hover {
+  border-color: var(--border-strong);
+}
+
+.ul-item.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.ul-radio {
+  position: relative;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 50%;
+}
+
+.ul-item.active .ul-radio {
+  border-color: var(--accent);
+}
+
+.ul-item.active .ul-radio::after {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.ul-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ul-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.ul-item.active .ul-name {
+  color: var(--accent-text);
+}
+
+.ul-tag {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.ul-desc {
+  overflow: hidden;
+  color: var(--text-3, var(--text-2));
+  font-size: 11.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ul-state {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.ul-state.ok {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.ul-state.bad {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.ul-state.auto {
+  background: var(--panel);
+  color: var(--text-3, var(--text-2));
+}
+
+.ul-empty {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0;
+  padding: 8px 2px;
+  color: var(--text-3, var(--text-2));
+  font-size: 12px;
 }
 
 /* ---------- 分片方式 ---------- */

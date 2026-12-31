@@ -110,7 +110,9 @@ use crate::l4d2::vpk::VpkArchive;
 /// 43：撤掉「内嵌 VPK 里的脚本」建边——引擎不会挂载 addon VPK 内部的子 VPK
 ///     （`pak01_dir.vpk` 只是个普通文件条目，这里它甚至位于 ` /` 目录下、不在根上），
 ///     只被它 `"wave"` 点名的语音按实际不会被加载算，仍归冗余。
-pub const VERSION: u32 = 43;
+/// 44：喷漆包清单 `scripts/sprays_manifest.txt` 点名的 vtf 建边到 `materials/vgui/logos/`
+///     下的 vmt/vtf（工坊喷漆包整包 32 个材质原被误判冗余）。
+pub const VERSION: u32 = 44;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[

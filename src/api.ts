@@ -4,6 +4,7 @@ import { mockApi } from "./mock";
 import type {
   ApplyListResult,
   UpdateCheck,
+  UpdateLineProbe,
   UpdatePrefs,
   AuthorEntry,
   AuthorFillResult,
@@ -368,6 +369,7 @@ const COMMAND_ZH: Record<string, string> = {
   update_download: "下载更新",
   update_install: "安装更新",
   update_settings_set: "设置更新偏好",
+  update_probe_lines: "探测更新线路",
   path_open: "打开本地路径",
   proxy_detect: "探测系统代理",
   proxy_set: "设置代理",
@@ -2406,9 +2408,13 @@ export const api = {
   updateInstall: (path: string) =>
     call<void>("update_install", { path }, () => mockApi.updateInstall(path)),
 
-  /** 保存更新设置（三个字段都可选，只传改动的那个） */
-  updateSettingsSet: (patch: { channel?: string; auto?: boolean; url?: string }) =>
+  /** 保存更新设置（四个字段都可选，只传改动的那个） */
+  updateSettingsSet: (patch: { channel?: string; auto?: boolean; url?: string; line?: string }) =>
     call<UpdatePrefs>("update_settings_set", patch, () => mockApi.updateSettingsSet(patch)),
+
+  /** 逐条探测更新线路（原始线路 + 各中转 + jsDelivr）能不能拿到 latest.json */
+  updateProbeLines: () =>
+    call<UpdateLineProbe[]>("update_probe_lines", undefined, () => mockApi.updateProbeLines()),
 
   /* ---- 浏览器扩展联动 ---- */
   /** 取走还没被显示的深链提示（冷启动时后端比界面先收到链接） */

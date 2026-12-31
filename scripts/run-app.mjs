@@ -12,8 +12,8 @@
  * 否则窗口里还是旧资源。因此这里统一走 `tauri build --debug --no-bundle`（会先跑 npm run build）。
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 
@@ -24,9 +24,23 @@ const targetDir = process.env.CARGO_TARGET_DIR
   : join(root, "src-tauri", "target");
 const exe = join(targetDir, "debug", "SafeRoom.exe");
 const isWin = process.platform === "win32";
+/**
+ * 构建临时文件（链接器中间文件、CDP 配置等）统一放到产物目录下的 .build-tmp。
+ * 默认系统 TEMP 在 C 盘，调试构建的链接中间文件动辄几个 G，会把 C 盘直接写满；
+ * 产物目录在 D 盘时这些文件也就跟着落在 D 盘。
+ */
+const buildTmp = join(targetDir, ".build-tmp");
+const buildCache = join(root, ".build-cache");
+mkdirSync(buildTmp, { recursive: true });
+mkdirSync(buildCache, { recursive: true });
 
 /** cargo 只装在 ~/.cargo/bin，不在系统 PATH；tauri CLI 内部要调 cargo metadata，必须能找得到 */
 const env = { ...process.env };
+// 构建子进程（cargo / rustc / MSVC 链接器 / npm / tauri CLI）的临时文件和缓存全部指向 D 盘
+env.TEMP = buildTmp;
+env.TMP = buildTmp;
+env.TMPDIR = buildTmp;
+env.npm_config_cache = join(buildCache, "npm");
 {
   const cargoBin = join(homedir(), ".cargo", "bin");
   if (existsSync(cargoBin)) {
@@ -145,7 +159,7 @@ function cdpConfigPath() {
       additionalBrowserArgs: `${args} --remote-debugging-port=${cdpPort}`.trim(),
     };
   });
-  const out = join(tmpdir(), `saferoom-cdp-${cdpPort}.json`);
+  const out = join(buildTmp, `saferoom-cdp-${cdpPort}.json`);
   writeFileSync(out, JSON.stringify({ app: { windows } }, null, 2), "utf8");
   return out;
 }

@@ -86,9 +86,29 @@ mod win {
         String::from_utf16_lossy(&entry.szExeFile[..end])
     }
 
+    fn creation_ticks(pid: u32) -> Option<u64> {
+        unsafe {
+            let handle = ProcHandle(OpenProcess(PROCESS_QUERY_INFORMATION, false, pid).ok()?);
+            let mut creation = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user)
+                .ok()
+                .map(|_| filetime_to_u64(&creation))
+        }
+    }
+
     /// 枚举当前进程及其全部子孙进程（SafeRoom + WebView2 子进程），返回 (pid, 是否 WebView2)。
+    ///
+    /// 必须结合创建时间判断父子关系：Windows 只记 ParentProcessId 数字，父进程退出后
+    /// 这个 PID 会被系统复用，孤儿进程的 ParentProcessId 就会「指到」恰好拿到同一 PID
+    /// 的无关新进程上。只按 PID 做 BFS 会把别家的整棵进程树算成自己的，内存 / CPU / GPU
+    /// 读数瞬间虚高（之前出现过别的应用进程被算进来，MEM 显示到 2.5G）。
+    /// 真正的子进程一定晚于父进程创建，早于父进程创建的一律不是它的孩子。
     fn process_tree() -> Vec<(u32, bool)> {
         let me = std::process::id();
+        let my_created = creation_ticks(me).unwrap_or(0);
         let mut pairs: Vec<(u32, u32, bool)> = Vec::new(); // (pid, ppid, is_webview2)
 
         unsafe {
@@ -110,20 +130,29 @@ mod win {
             let _ = CloseHandle(snap);
         }
 
-        // 从自己开始按父子关系做 BFS
-        let mut tree: Vec<(u32, bool)> = vec![(me, false)];
+        // 从自己开始按父子关系做 BFS，每一项带上创建时间用于下一代校验
+        let mut tree: Vec<(u32, u64, bool)> = vec![(me, my_created, false)];
         let mut seen: HashSet<u32> = HashSet::from([me]);
         let mut cursor = 0;
         while cursor < tree.len() {
-            let parent = tree[cursor].0;
+            let (parent, parent_created, _) = tree[cursor];
             for &(pid, ppid, is_wv) in &pairs {
-                if ppid == parent && pid != 0 && seen.insert(pid) {
-                    tree.push((pid, is_wv));
+                if ppid != parent || pid == 0 || seen.contains(&pid) {
+                    continue;
+                }
+                let Some(created) = creation_ticks(pid) else {
+                    continue;
+                };
+                if parent_created > 0 && created < parent_created {
+                    continue;
+                }
+                if seen.insert(pid) {
+                    tree.push((pid, created, is_wv));
                 }
             }
             cursor += 1;
         }
-        tree
+        tree.into_iter().map(|(pid, _, is_wv)| (pid, is_wv)).collect()
     }
 
     /// 回收进程树内所有进程的工作集：把闲置的物理页交还给系统。
