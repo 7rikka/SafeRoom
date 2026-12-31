@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rune::{Color, El, ScrollSpec, Shadow, TextStyle, Tx, col, el, hex, icon, row, text};
+use rune::{Color, El, ScrollSpec, Shadow, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 use serde::Deserialize;
 
@@ -167,20 +167,33 @@ impl QcUi {
     }
 }
 
-const LEGEND: [(&str, &str, u16); 12] = [
-    ("覆盖", "会顶掉官方同名文件的", 0),
-    ("引用", "被包内其他活着的文件引用的", 1),
-    ("主件", "模型主件（MDL）", 2),
-    ("配套", "模型配套文件（VVD / VTX / PHY / ANI）", 3),
-    ("冗余", "没有任何活着的文件引用", 4),
-    ("目标缺失", "它引用的文件不在包里，原版也没有", 5),
-    ("不读", "路径不对、格式不认，或作者留的备份副本", 6),
-    ("备份", "CRC32 确认与原版 VPK 文件相同的备份副本", 7),
-    ("入口", "引擎按固定名自动加载的 VScript 入口", 8),
-    ("脚本", "普通 VScript 或 missions 战役脚本", 9),
-    ("地图", "地图本体与同名导航网格", 10),
-    ("颜色校正", "颜色校正表（.vcc）及其色阶源数据", 11),
+/// (标签, 悬停说明, 筛选位, 圆点色键)：与主线 `legendItems` + `.qc-legend-dot.*` 一致
+const LEGEND: [(&str, &str, u16, &str); 12] = [
+    ("覆盖", "会顶掉官方同名文件的", 0, "ok"),
+    ("引用", "被包内其他活着的文件引用的", 1, "text3"),
+    ("主件", "模型主件（MDL）", 2, "accent"),
+    ("配套", "模型配套文件（VVD / VTX / PHY / ANI）", 3, "info"),
+    ("冗余", "没有任何活着的文件引用（引用它的文件自己也没人要）", 4, "warn"),
+    ("目标缺失", "它引用的文件不在包里，原版也没有", 5, "danger"),
+    ("不读", "游戏不读的：路径不对、格式不认，或作者留的备份副本", 6, "info"),
+    ("备份", "CRC32 确认与原版 VPK 文件相同的备份副本", 7, "accent2"),
+    ("入口", "引擎按固定名自动加载的 VScript 入口，无需被任何文件引用", 8, "accent"),
+    ("脚本", "普通 VScript（.nut）或 missions 战役脚本，靠入口/配置加载", 9, "info"),
+    ("地图", "地图本体与同名导航网格（maps/*.bsp / .nav / .ain / .lmp）", 10, "info"),
+    ("颜色校正", "颜色校正表（.vcc）及其色阶源数据（colorcorrection.raw）", 11, "accent2"),
 ];
+
+fn legend_dot(key: &str) -> Color {
+    match key {
+        "ok" => tok::ok(),
+        "warn" => tok::warn(),
+        "danger" => tok::danger(),
+        "info" => tok::info_text(),
+        "accent" => tok::accent(),
+        "accent2" => crate::theme::cur().accent2,
+        _ => tok::text3(),
+    }
+}
 
 const REF_KIND_TEXT: [(&str, &str); 15] = [
     ("vmtTexture", "材质贴图"),
@@ -223,10 +236,6 @@ fn category_text(c: &str) -> String {
         _ => c,
     }
     .to_owned()
-}
-
-fn hx(s: &str) -> Color {
-    hex(s).unwrap_or(Color::BLACK)
 }
 
 fn fmt_relative(at: u64) -> String {
@@ -349,10 +358,10 @@ fn part_label(part: &str) -> String {
     }
 }
 
-fn pill(label: String, fg: Color, bg: Color, border: Color, size: f32) -> El {
+fn pill(label: String, fg: Color, bg: Color, border: Color, size: f32, pad: f32) -> El {
     row()
         .h(size + 8.0)
-        .px(6.0)
+        .px(pad)
         .center_y()
         .radius(4.0)
         .fill(bg)
@@ -362,13 +371,50 @@ fn pill(label: String, fg: Color, bg: Color, border: Color, size: f32) -> El {
 
 fn badge(label: &str, tone: &str) -> El {
     let (fg, bg, bd) = match tone {
-        "ok" => (tok::ok_text(), tok::ok().alpha(0.13), tok::ok().alpha(0.3)),
-        "warn" => (tok::warn_text(), tok::warn().alpha(0.13), tok::warn().alpha(0.3)),
-        "bad" => (tok::danger_text(), tok::danger().alpha(0.13), tok::danger().alpha(0.3)),
-        "info" => (hx("#60a5fa"), hx("#60a5fa").alpha(0.12), hx("#60a5fa").alpha(0.3)),
+        "ok" => (tok::ok_text(), tok::ok_soft(), tok::ok_line()),
+        "warn" => (tok::warn_text(), tok::warn_soft(), tok::warn_line()),
+        "bad" => (tok::danger_text(), tok::danger_soft(), tok::danger_line()),
+        "info" => (tok::info_text(), tok::info_soft(), tok::info_line()),
+        // 页签计数：主线 .qc-tab-badge / .qc-tab-badge.weapon，无边框小胶囊
+        "tab_warn" | "tab_accent" => {
+            let (fg, bg) = if tone == "tab_warn" {
+                (tok::warn_text(), tok::warn_soft())
+            } else {
+                (tok::accent_text(), tok::accent_soft())
+            };
+            return row()
+                .h(15.0)
+                .px(5.0)
+                .center_y()
+                .radius(8.0)
+                .fill(bg)
+                .child(text(label.to_owned()).font(TextStyle::new(10.0, 400.0)).color(fg));
+        }
         _ => (tok::text2(), tok::fill(), tok::border()),
     };
-    pill(label.to_owned(), fg, bg, bd, 9.5)
+    pill(label.to_owned(), fg, bg, bd, 9.5, 6.0)
+}
+
+/// 目录树上的小类型签，对应主线 `.qc-tag`（9px / 14px 行高，无边框）
+fn tag(label: &str, tone: &str, tip: String) -> El {
+    let (fg, bg) = match tone {
+        "overrides" => (tok::ok_text(), tok::ok_soft()),
+        "entry" | "model" => (tok::accent(), tok::info_soft()),
+        "script" | "map" | "audio" | "companion" | "info" => (tok::info_text(), tok::info_soft()),
+        "cc" | "backup" => (crate::theme::cur().accent2, tok::info_soft()),
+        "redundant" => (tok::warn_text(), tok::warn_soft()),
+        "note" => (tok::text3(), tok::hover_strong()),
+        "referenced" => (tok::text2(), tok::hover_strong()),
+        _ => (tok::text2(), tok::fill()),
+    };
+    row()
+        .h(14.0)
+        .px(4.0)
+        .center_y()
+        .radius(3.0)
+        .fill(bg)
+        .label(tip)
+        .child(text(label.to_owned()).font(TextStyle::new(9.0, 400.0)).color(fg))
 }
 
 fn stat_cell(label: &str, value: String, size: String, tone: &str) -> El {
@@ -385,6 +431,11 @@ fn stat_cell(label: &str, value: String, size: String, tone: &str) -> El {
         .radius(7.0)
         .fill(tok::fill())
         .border(1.0, tok::border())
+        .label(if label == "会生效" {
+            "落在游戏目录里、且不是冗余的文件数。分母是除元数据（addoninfo / 封面）外的全部文件；冗余和游戏不读的都没算进分子。".to_owned()
+        } else {
+            String::new()
+        })
         .child(
             text(label.to_owned())
                 .font(TextStyle::new(10.0, 400.0))
@@ -408,7 +459,7 @@ fn stat_cell(label: &str, value: String, size: String, tone: &str) -> El {
 
 fn basic_page(report: &QcReport, m: &ModItem, k: &Kit) -> El {
     let c = &report.counts;
-    let mut body = col().w_full().gap(8.0).px(22.0).py(14.0);
+    let mut body = col().w_full().gap(8.0).px(26.0).pt(14.0).pb(18.0);
     let redundant_live = report
         .graph
         .as_ref()
@@ -436,7 +487,21 @@ fn basic_page(report: &QcReport, m: &ModItem, k: &Kit) -> El {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(pill(verdict_text(v).to_owned(), vfg, vbg, vbd, 12.0))
+            .flex_wrap()
+            .child(
+                row()
+                    .h(21.0)
+                    .px(9.0)
+                    .center_y()
+                    .radius(4.0)
+                    .fill(vbg)
+                    .border(1.0, vbd)
+                    .child(
+                        text(verdict_text(v).to_owned())
+                            .font(TextStyle::new(12.0, 600.0))
+                            .color(vfg),
+                    ),
+            )
             .child(
                 text(format!(
                     "{} / {} 个文件会被游戏读取 · {}",
@@ -533,7 +598,7 @@ fn basic_page(report: &QcReport, m: &ModItem, k: &Kit) -> El {
                 level: "info".into(),
                 title: "冗余文件".into(),
                 detail: format!(
-                    "这些文件没有任何活着的文件引用，装进去也不会被游戏读取（共 {} 个，占 {}）。引用它的文件如果自己也没人要，一样算。地图、战役清单、脚本入口和模型配套文件已排除；只是占空间，不影响生效。",
+                    "这些文件没有任何活着的文件引用，装进去也不会被游戏读取（共 {} 个，占 {}）。引用它的文件如果自己也没人要，一样算——所以作者改名留下的旧副本会成对出现在这里。地图、战役清单、脚本入口和模型配套文件已排除；只是占空间，不影响生效。",
                     g.redundant.len(),
                     fmt_size(c.redundant_bytes)
                 ),
@@ -545,65 +610,70 @@ fn basic_page(report: &QcReport, m: &ModItem, k: &Kit) -> El {
     if !issues.is_empty() {
         body = body.child(
             text(format!("发现 {} 项", issues.len()))
-                .font(TextStyle::new(12.0, 600.0))
-                .color(tok::text2()),
+                .font(TextStyle::new(11.0, 600.0))
+                .color(tok::text3()),
         );
         for issue in issues {
-            let dot = match issue.level.as_str() {
-                "error" => tok::danger(),
-                "warn" => tok::warn(),
-                _ => hx("#60a5fa"),
+            let (dot, bg, bd) = match issue.level.as_str() {
+                "error" => (tok::danger(), tok::danger_soft(), tok::danger_line()),
+                "warn" => (tok::warn(), tok::warn_soft(), tok::warn_line()),
+                _ => (tok::text2(), tok::fill(), tok::border()),
             };
-            let card = col()
+            let mut card = col()
                 .w_full()
                 .gap(4.0)
                 .px(11.0)
                 .py(9.0)
-                .radius(8.0)
-                .fill(tok::fill())
-                .border(1.0, tok::border())
+                .radius(7.0)
+                .fill(bg)
+                .border(1.0, bd)
                 .child(
                     row()
                         .w_full()
-                        .gap(7.0)
+                        .gap(6.0)
                         .center_y()
-                        .child(
-                            el()
-                                .size(7.0, 7.0)
-                                .radius(999.0)
-                                .fill(dot),
-                        )
+                        .child(el().size(6.0, 6.0).radius(999.0).fill(dot))
                         .child(
                             text(issue.title.clone())
-                                .font(TextStyle::new(12.0, 600.0))
+                                .font(TextStyle::new(12.5, 600.0))
                                 .color(tok::text()),
                         )
                         .child(
                             text(if issue.count > 0 { issue.count.to_string() } else { String::new() })
-                                .font(TextStyle::new(11.0, 500.0).mono())
-                                .color(tok::text3()),
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tok::text2()),
                         ),
                 )
                 .child(
                     text(issue.detail.clone())
-                        .font(TextStyle::new(11.0, 400.0))
+                        .font(TextStyle::new(12.0, 400.0))
                         .color(tok::text2())
                         .wrap(),
                 );
-            let mut card = card;
-            for s in issue.samples.iter().take(60) {
+            if !issue.samples.is_empty() {
+                let mut samples = col().w_full().gap(0.0).mt(3.0);
+                for s in issue.samples.iter().take(200) {
+                    samples = samples.child(
+                        text(format!("· {s}"))
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tok::text3())
+                            .label(s.clone())
+                            .truncate(),
+                    );
+                }
+                if issue.samples.len() > 200 {
+                    samples = samples.child(
+                        text(format!("…… 还有 {} 条", issue.samples.len() - 200))
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tok::text3()),
+                    );
+                }
                 card = card.child(
-                    text(s.clone())
-                        .font(TextStyle::new(10.0, 400.0).mono())
-                        .color(tok::text3())
-                        .truncate(),
-                );
-            }
-            if issue.samples.len() > 60 {
-                card = card.child(
-                    text(format!("…… 还有 {} 条", issue.samples.len() - 60))
-                        .font(TextStyle::new(10.0, 400.0))
-                        .color(tok::text3()),
+                    col()
+                        .w_full()
+                        .max_h(186.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(samples),
                 );
             }
             body = body.child(card);
@@ -612,7 +682,7 @@ fn basic_page(report: &QcReport, m: &ModItem, k: &Kit) -> El {
         body = body.child(
             text("没有发现问题。".to_owned())
                 .font(TextStyle::new(12.0, 400.0))
-                .color(tok::text3()),
+                .color(tok::text2()),
         );
     }
     let _ = (m, k);
@@ -706,6 +776,48 @@ fn file_kind_tag(p: &str) -> Option<&'static str> {
     None
 }
 
+fn by_key_of(g: &QcGraph, key: &str) -> String {
+    g.files
+        .iter()
+        .find(|f| f.key == key)
+        .map(|f| f.path.clone())
+        .unwrap_or_else(|| key.to_owned())
+}
+
+/// 树上「这类文件本来就不进游戏」的标签，对应主线 `noteTag`
+fn note_tag(f: &QcRefFile) -> Option<(&'static str, &'static str, String)> {
+    match f.category.as_str() {
+        "meta" => Some((
+            "元数据",
+            "note",
+            "游戏只在「附加内容」列表里用它显示标题和缩略图，不进游戏世界".to_owned(),
+        )),
+        "foreign" => Some(("不读", "info", "路径或扩展名游戏不认，装了也不会被读取".to_owned())),
+        "unread" => Some((
+            "不读",
+            "info",
+            "作者留的备份副本，游戏只认 maps/<地图>_commentary.txt，不会读这个文件".to_owned(),
+        )),
+        "backup" => {
+            let tip = if let Some(b) = &f.backup_of {
+                format!(
+                    "是原版 {} 的备份（来自 {}，CRC32 0x{:x} 一致）",
+                    b.path, b.source, b.crc
+                )
+            } else {
+                "与原版 VPK 里的某个文件 CRC32 一致".to_owned()
+            };
+            Some(("备份", "backup", tip))
+        }
+        "source" => Some((
+            "工程文件",
+            "note",
+            "作者的源文件 / 工程文件，游戏运行时不读取".to_owned(),
+        )),
+        _ => None,
+    }
+}
+
 fn companion_sets(g: &QcGraph) -> (HashMap<String, Vec<String>>, HashMap<String, String>) {
     let mut by_model: HashMap<String, Vec<String>> = HashMap::new();
     let mut by_member: HashMap<String, String> = HashMap::new();
@@ -755,86 +867,112 @@ fn hit_filter(ui: &QcUi, g: &QcGraph, f: &QcRefFile) -> bool {
 }
 
 fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
-    let mut body = col().w_full().gap(8.0).px(22.0).py(12.0);
-    let bar = row()
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(
-            text(format!(
-                "共 {} 个文件 · {} 条引用 · {} 个覆盖原版 · {} 个冗余{}",
-                g.files.len(),
-                g.edges.len(),
-                g.overrides,
-                g.redundant.len(),
-                if g.truncated { "（不完整）" } else { "" }
-            ))
+    let mut body = col().w_full().gap(10.0).px(26.0).pt(12.0).pb(16.0);
+    // 统计行：覆盖原版绿色、冗余琥珀色，与主线 .qc-overrides-text / .qc-redundant-text 一致
+    let mut stat_line = row().gap(4.0).center_y().flex_wrap();
+    stat_line = stat_line.child(
+        text(format!("共 {} 个文件 · {} 条引用 · ", g.files.len(), g.edges.len()))
             .font(TextStyle::new(11.5, 400.0))
             .color(tok::text2()),
-        )
-        .child(if let Some(sc) = scope {
+    );
+    stat_line = stat_line.child(
+        text(format!("{} 个覆盖原版", g.overrides))
+            .font(TextStyle::new(11.5, 600.0))
+            .color(tok::ok_text()),
+    );
+    stat_line = stat_line.child(
+        text(" · ".to_owned())
+            .font(TextStyle::new(11.5, 400.0))
+            .color(tok::text2()),
+    );
+    stat_line = stat_line.child(
+        text(format!("{} 个冗余", g.redundant.len()))
+            .font(TextStyle::new(11.5, 600.0))
+            .color(tok::warn_text()),
+    );
+    if g.truncated {
+        stat_line = stat_line.child(
+            text("（不完整）".to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(tok::warn_text())
+                .label(format!(
+                    "{} 个文件太大没解析，它们引用谁看不到，冗余数字可能多算",
+                    g.skipped
+                )),
+        );
+    }
+    if let Some(sc) = scope {
+        stat_line = stat_line.child(
             pill(
                 format!("合集「{}」{} 个分包联合质检", sc.name, sc.members.len()),
                 tok::text2(),
-                tok::fill(),
+                tok::panel(),
                 tok::border(),
                 10.5,
+                6.0,
             )
-            .label(format!("联合质检的分包：{}", sc.members.join("、")))
-        } else {
-            el()
-        });
-    body = body.child(bar);
-    // 图例兼多选筛选器（6 个一行）
-    for chunk in LEGEND.chunks(6) {
-        let mut r = row().w_full().gap(4.0).center_y();
-        for (label, tip, bit) in chunk {
-            let on = ui.has(*bit);
-            let l = label.to_string();
-            let t = tip.to_string();
-            let b = *bit;
-            r = r.child(
-                row()
-                    .h(22.0)
-                    .px(6.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(5.0)
-                    .fill(if on { tok::hover_strong() } else { tok::fill() })
-                    .border(1.0, if on { tok::border_strong() } else { tok::border() })
-                    .cursor(rune::Cursor::Pointer)
-                    .label(t)
-                    .on_press(move |s: &mut App, _tx: &mut Tx| {
-                        s.qc_ui.toggle(b);
-                    })
-                    .child(
-                        el()
-                            .size(6.0, 6.0)
-                            .radius(2.0)
-                            .fill(if on { tok::accent() } else { tok::text3() }),
-                    )
-                    .child(
-                        text(l)
-                            .font(TextStyle::new(10.0, 400.0))
-                            .color(if on { tok::text() } else { tok::text3() }),
-                    ),
-            );
-        }
-        body = body.child(r);
+            .ml(8.0)
+            .label(format!("联合质检的分包：{}", sc.members.join("、"))),
+        );
     }
-    if ui.filters != 0 {
-        body = body.child(
+    // 图例兼多选筛选器：与主线 .qc-legend 一致，含「全部」清除按钮
+    let mut legend = row().gap(2.0).center_y().flex_wrap();
+    let all_on = ui.filters == 0;
+    legend = legend.child(
+        row()
+            .h(20.0)
+            .px(6.0)
+            .gap(4.0)
+            .center_y()
+            .radius(5.0)
+            .fill(if all_on { tok::hover_strong() } else { tok::panel() })
+            .border(1.0, if all_on { tok::border() } else { tok::panel() })
+            .cursor(rune::Cursor::Pointer)
+            .label("显示全部文件（清除筛选）".to_owned())
+            .on_press(|s: &mut App, _tx: &mut Tx| s.qc_ui.filters = 0)
+            .child(
+                text("全部".to_owned())
+                    .font(TextStyle::new(10.0, 400.0))
+                    .color(if all_on { tok::text() } else { tok::text3() }),
+            ),
+    );
+    for (label, tip, bit, color_key) in LEGEND {
+        let on = ui.has(bit);
+        let l = label.to_string();
+        let t = format!("{tip}（可多选，取并集；再点取消）");
+        let b = bit;
+        let dot = legend_dot(color_key);
+        legend = legend.child(
             row()
+                .h(20.0)
+                .px(6.0)
+                .gap(4.0)
+                .center_y()
+                .radius(5.0)
+                .fill(if on { tok::hover_strong() } else { tok::panel() })
+                .border(1.0, if on { tok::border() } else { tok::panel() })
                 .cursor(rune::Cursor::Pointer)
-                .label("清除图例筛选".to_owned())
-                .on_press(|s: &mut App, _tx: &mut Tx| s.qc_ui.filters = 0)
+                .label(t)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.qc_ui.toggle(b);
+                })
+                .child(el().size(7.0, 7.0).radius(2.0).fill(dot))
                 .child(
-                    text("清除筛选".to_owned())
-                        .font(TextStyle::new(10.5, 500.0))
-                        .color(tok::accent_text()),
+                    text(l)
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(if on { tok::text() } else { tok::text3() }),
                 ),
         );
     }
+    body = body.child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .flex_wrap()
+            .child(stat_line)
+            .child(legend),
+    );
 
     let tree = build_tree(&g.files);
     // 首次打开默认展开第一层目录（渲染期只读，点击时由回调改写 s.qc_ui）
@@ -895,14 +1033,18 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
     let has_dirs = !expand_all.is_empty();
     let all_expanded = has_dirs && expand_all.iter().all(|p| is_expanded(p));
 
-    let mut tree_col = col().w_full().gap(0.0).px(4.0).py(3.0);
+    let (by_model, by_member) = companion_sets(g);
+    let mut tree_col = col().w_full().gap(0.0).py(3.0);
     for (depth, n) in rows {
+        let in_set = n.file.is_some_and(|f| by_member.contains_key(&f.key));
+        let is_host = n.file.is_some_and(|f| by_member.get(&f.key).is_some_and(|m| m == &f.key));
         let mut r = row()
             .w_full()
-            .h(23.0)
+            .h(22.0)
             .center_y()
             .gap(4.0)
-            .px(6.0)
+            .pr(8.0)
+            .pl(8.0 + depth as f32 * 15.0)
             .radius(4.0)
             .cursor(rune::Cursor::Pointer)
             .label(n.path.clone());
@@ -921,6 +1063,9 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         } else {
             r = r.hover_fill(tok::hover());
         }
+        if in_set {
+            r = r.child(el().size(2.0, 14.0).radius(1.0).fill(tok::info_line()));
+        }
         r = r.child(
             text(if n.folder {
                 if is_expanded(&n.path) { "▾" } else { "▸" }
@@ -934,69 +1079,125 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         );
         r = r.child(
             text(n.name.clone())
-                .font(TextStyle::new(11.0, if n.folder { 600.0 } else { 400.0 }))
-                .color(if n.folder { tok::text() } else { tok::text2() })
-                .w((200.0 - depth.min(8) as f32 * 12.0).max(60.0))
+                .font(TextStyle::new(11.5, if n.folder || (is_host && !n.file.is_some_and(|f| f.map)) { 600.0 } else { 400.0 }))
+                .color(if n.folder || is_host { tok::text() } else { tok::text2() })
+                .grow(1.0)
+                .min_w(0.0)
                 .truncate(),
         );
         if let Some(f) = n.file {
+            let mut tags = row().gap(3.0).center_y();
+            let set_tip = by_model
+                .get(by_member.get(&f.key).map(String::as_str).unwrap_or(""))
+                .map(|members| {
+                    let paths = members
+                        .iter()
+                        .map(|k| by_key_of(g, k))
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    format!("同一套（{}）：{paths}", members.len())
+                })
+                .unwrap_or_default();
             if f.overrides {
-                r = r.child(badge("覆盖", "ok"));
+                tags = tags.child(tag(
+                    "覆盖",
+                    "overrides",
+                    format!("覆盖原版：{}", f.overrides_in.as_deref().unwrap_or("原版")),
+                ));
             }
             if f.entry {
-                r = r.child(badge("入口", "info"));
+                tags = tags.child(tag(
+                    "入口",
+                    "entry",
+                    "引擎按固定名自动加载的脚本入口，无需任何文件引用".to_owned(),
+                ));
             }
             if f.script {
-                r = r.child(badge(if is_mission_script(&f.path) { "战役脚本" } else { "脚本" }, "info"));
+                let mission = is_mission_script(&f.path);
+                tags = tags.child(tag(
+                    if mission { "战役脚本" } else { "脚本" },
+                    "script",
+                    if mission {
+                        "战役脚本：定义战役名称、地图顺序、模式与结局配置；引擎扫描 missions/ 下的 txt 自动加载，不需要别处引用".to_owned()
+                    } else {
+                        "普通 VScript：靠入口或其它脚本 IncludeScript 加载".to_owned()
+                    },
+                ));
             }
             if f.map {
-                r = r.child(badge("地图", "info"));
+                tags = tags.child(tag(
+                    "地图",
+                    "map",
+                    "地图本体或同名导航网格（.bsp / .nav / .ain / .lmp）".to_owned(),
+                ));
             }
             if f.color_correction {
-                r = r.child(badge("颜色校正", "info"));
+                tags = tags.child(tag(
+                    "颜色校正",
+                    "cc",
+                    "颜色校正表（.vcc）或色阶源数据（colorcorrection.raw）".to_owned(),
+                ));
             }
             if f.referenced > 0 && !f.companion {
-                r = r.child(badge("引用", ""));
+                tags = tags.child(tag(
+                    "引用",
+                    "referenced",
+                    format!("被 {} 个文件引用", f.referenced),
+                ));
             }
-            let (by_model, by_member) = companion_sets(g);
-            let is_host = by_member.get(&f.key).is_some_and(|m| m == &f.key);
-            if is_host && !f.map {
+            if is_host {
                 let cnt = by_model.get(&f.key).map(|v| v.len()).unwrap_or(0);
-                r = r.child(badge(&format!("主件 · {cnt}"), "info"));
+                tags = tags.child(tag("主件", "model", set_tip.clone()).child(
+                    text(format!(" · {cnt}"))
+                        .font(TextStyle::new(9.0, 400.0))
+                        .color(tok::accent()),
+                ));
             } else if f.companion {
-                r = r.child(badge("配套", "info"));
-            } else if f.path.to_ascii_lowercase().ends_with(".mdl") && !f.map {
-                r = r.child(badge("模型", "info"));
+                tags = tags.child(tag("配套", "companion", set_tip));
+            }
+            if f.path.to_ascii_lowercase().ends_with(".mdl")
+                && !f.companion
+                && !f.map
+                && !is_host
+            {
+                tags = tags.child(tag(
+                    "模型",
+                    "model",
+                    "模型文件（MDL）：骨架、动画与模型引用；没有同名的 VVD / VTX / PHY / ANI 配套文件".to_owned(),
+                ));
             }
             if is_sound_cache(&f.path) {
-                r = r.child(badge("音频缓存", "info"));
+                tags = tags.child(tag(
+                    "音频缓存",
+                    "audio",
+                    "音效缓存（sound.cache）：记录 sound/ 下每个音效的格式、时长与口型数据的二进制缓存，由素材目录生成".to_owned(),
+                ));
             }
             if f.redundant {
-                r = r.child(badge("冗余", "warn"));
+                tags = tags.child(tag(
+                    "冗余",
+                    "redundant",
+                    "没有任何活着的文件引用它（引用它的文件自己也没人要）".to_owned(),
+                ));
             }
-            match f.category.as_str() {
-                "meta" => r = r.child(badge("元数据", "")),
-                "foreign" | "unread" => r = r.child(badge("不读", "info")),
-                "backup" => r = r.child(badge("备份", "info")),
-                "source" => r = r.child(badge("工程文件", "")),
-                _ => {}
+            if let Some((label, tone, tip)) = note_tag(f) {
+                tags = tags.child(tag(label, tone, tip));
             }
-            if let Some(tag) = file_kind_tag(&f.path) {
-                r = r.child(badge(tag, ""));
-            }
+            r = r.child(tags);
         }
         tree_col = tree_col.child(r);
     }
 
     let mut left = col().w(460.0).min_w(0.0).gap(5.0);
+    let link_color = if filtering { tok::text3() } else { tok::accent_text() };
     left = left.child(
         row()
             .w_full()
             .center_y()
-            .gap(12.0)
+            .gap(10.0)
             .child(
                 row()
-                    .label("展开所有目录".to_owned())
+                    .label(if filtering { "筛选时命中的分支已经全部展开" } else { "展开所有目录" }.to_owned())
                     .cursor(rune::Cursor::Pointer)
                     .on_press(|s: &mut App, _tx: &mut Tx| {
                         if s.qc_ui.filters == 0 {
@@ -1004,11 +1205,11 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
                             s.qc_ui.expanded_once = true;
                         }
                     })
-                    .child(text("全部展开".to_owned()).font(TextStyle::new(10.5, 400.0)).color(tok::accent_text())),
+                    .child(text("全部展开".to_owned()).font(TextStyle::new(10.5, 400.0)).color(link_color)),
             )
             .child(
                 row()
-                    .label("只留第一层目录".to_owned())
+                    .label(if filtering { "筛选时命中的分支已经全部展开" } else { "只留第一层目录" }.to_owned())
                     .cursor(rune::Cursor::Pointer)
                     .on_press(|s: &mut App, _tx: &mut Tx| {
                         if s.qc_ui.filters == 0 {
@@ -1016,7 +1217,7 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
                             s.qc_ui.expanded_once = false;
                         }
                     })
-                    .child(text("全部收起".to_owned()).font(TextStyle::new(10.5, 400.0)).color(tok::accent_text())),
+                    .child(text("全部收起".to_owned()).font(TextStyle::new(10.5, 400.0)).color(link_color)),
             ),
     );
     let _ = (all_expanded, filtering);
@@ -1039,35 +1240,72 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(10.0)
-        .px(12.0)
+        .px(14.0)
         .py(12.0)
         .radius(8.0)
         .fill(tok::fill())
         .border(1.0, tok::border())
         .scroll(ScrollSpec { stick_bottom: false });
+    let (by_model, by_member) = companion_sets(g);
     if let Some(f) = ui.selected.as_deref().and_then(|p| by_path.get(p).copied()) {
-        right = right.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(text(f.path.clone()).font(TextStyle::new(11.5, 600.0).mono()).color(tok::text()).wrap())
-                .child(
-                    row()
-                        .w_full()
-                        .gap(5.0)
-                        .child(badge(&category_text(&f.category), ""))
-                        .child(badge(&fmt_size(f.bytes), ""))
-                        .child(if f.overrides { badge("覆盖原版", "ok") } else { el() })
-                        .child(if f.entry { badge("脚本入口", "info") } else { el() })
-                        .child(if f.redundant { badge("冗余", "warn") } else { el() })
-                        .child(if f.referenced > 0 {
-                            badge(&format!("被引用 {}", f.referenced), "")
-                        } else {
-                            el()
-                        }),
-                ),
+        let set_model = by_member.get(&f.key).map(String::as_str);
+        let model_host = !f.map && set_model.is_some_and(|m| m == &f.key);
+        let mut head = col().w_full().gap(6.0).pb(10.0).border_sides([0.0, 0.0, 1.0, 0.0], tok::border());
+        head = head.child(
+            text(f.path.clone()).font(TextStyle::new(12.0, 400.0).mono()).color(tok::text()).wrap(),
         );
-        // 解释性提示（对齐主线右侧 qc-ref-note）
+        let mut bgs = row().w_full().gap(5.0).flex_wrap();
+        bgs = bgs
+            .child(badge(&category_text(&f.category), ""))
+            .child(badge(&fmt_size(f.bytes), ""));
+        if f.overrides {
+            bgs = bgs.child(badge("覆盖原版", "ok"));
+        }
+        if f.entry {
+            bgs = bgs.child(badge("脚本入口", "info"));
+        }
+        if f.script {
+            bgs = bgs.child(badge(
+                if is_mission_script(&f.path) { "战役脚本" } else { "脚本" },
+                "info",
+            ));
+        }
+        if f.map {
+            bgs = bgs.child(badge("地图", "info"));
+        }
+        if f.color_correction {
+            bgs = bgs.child(badge("颜色校正", "info"));
+        }
+        if f.referenced > 0 {
+            bgs = bgs.child(
+                badge(&format!("被引用 {}", f.referenced), "")
+                    .label("只算活着的引用方".to_owned()),
+            );
+        }
+        if let Some(m) = set_model {
+            bgs = bgs.child(badge(
+                if f.map { "地图主件" } else { "模型主件" },
+                "info",
+            ));
+            if m != &f.key {
+                bgs = bgs.child(badge("配套文件", "info"));
+            }
+        }
+        if f.path.to_ascii_lowercase().ends_with(".mdl")
+            && !f.companion
+            && !f.map
+            && !model_host
+        {
+            bgs = bgs.child(badge("模型", "info"));
+        }
+        if is_sound_cache(&f.path) {
+            bgs = bgs.child(badge("音频缓存", "info"));
+        }
+        if f.redundant {
+            bgs = bgs.child(badge("冗余", "warn"));
+        }
+        right = right.child(head.child(bgs));
+        // 解释性提示（对齐主线右侧 qc-ref-note 全量文案）
         if f.overrides {
             right = right.child(
                 text(format!(
@@ -1083,7 +1321,7 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         if let Some(b) = &f.backup_of {
             right = right.child(
                 text(format!(
-                    "原版备份：这个文件是官方 {}（{}）的备份，CRC32 0x{:x} 一致；引擎不会读这份带后缀的副本。",
+                    "原版备份：这个文件是官方游戏里 {}（{}）的备份，两份 CRC32 一致 0x{:x}。引擎不会读这份带后缀的副本，真正生效的是原路径那份。",
                     b.path, b.source, b.crc
                 ))
                 .font(TextStyle::new(10.5, 400.0))
@@ -1093,7 +1331,7 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         }
         if f.entry {
             right = right.child(
-                text("脚本入口：引擎在地图/模式启动时按固定文件名直接执行，同名全局函数会互相覆盖，是脚本冲突最该留意的一类文件。".to_owned())
+                text("脚本入口：引擎在地图/模式启动时按固定文件名直接执行这个脚本，不需要任何文件引用它。多个 MOD 的同名入口都会执行、共享同一张 Squirrel 根表，所以同名全局函数会互相覆盖——它是脚本冲突最该留意的一类文件。".to_owned())
                     .font(TextStyle::new(10.5, 400.0))
                     .color(tok::ok_text())
                     .wrap(),
@@ -1102,9 +1340,9 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         if f.script {
             right = right.child(
                 text(if is_mission_script(&f.path) {
-                    "战役脚本：定义战役名称、地图顺序、模式与结局配置；引擎扫描 missions/ 自动加载，不需要别处引用。"
+                    "战役脚本：定义战役名称、地图顺序、模式与结局配置；引擎启动或枚举战役时直接扫描 missions/ 下的 .txt 自动加载，不需要别处引用它。"
                 } else {
-                    "脚本：由入口或其它脚本用 IncludeScript 加载后才生效，本身不算入口。"
+                    "脚本：这个文件不会被引擎直接执行，而是由入口脚本或其它脚本用 IncludeScript 加载后才生效。它本身不算入口，改它时只要调用方没变就不会影响加载。"
                 }
                 .to_owned())
                 .font(TextStyle::new(10.5, 400.0))
@@ -1114,38 +1352,70 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         }
         if f.map {
             right = right.child(
-                text("地图：引擎按地图名从 maps/ 直接加载；同名的 .nav / .ain / .lmp 按文件名配对。".to_owned())
-                    .font(TextStyle::new(10.5, 400.0))
-                    .color(tok::ok_text())
-                    .wrap(),
+                text(if f.key.to_ascii_lowercase().ends_with(".bsp") {
+                    "地图：引擎按地图名从 maps/ 直接加载，不需要任何文件引用它。同名的 .nav / .ain / .lmp 配套文件按文件名配对，列在下面「同一套文件」。"
+                } else {
+                    "地图：引擎按地图名从 maps/ 直接加载，不需要任何文件引用它。这是地图的配套文件，按文件名和同名 .bsp 配对，内容里不写路径。"
+                }
+                .to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(tok::ok_text())
+                .wrap(),
             );
         }
         if f.color_correction {
+            let cc_tip = if f.key.to_ascii_lowercase().ends_with(".vcc") {
+                "颜色校正：这是调色工具的工程文件（VCC，DMX 调色操作列表：色彩平衡、色阶、曲线等），用来编辑和导出颜色校正；游戏运行时不读取它。L4D2 实际加载的是导出后的 .raw / .pwl.raw 查找表，放在 materials/correction/ 下。".to_owned()
+            } else {
+                let ext = if f.key.to_ascii_lowercase().ends_with(".pwl.raw") { ".pwl.raw" } else { ".raw" };
+                let typo = if f.category == "typo" {
+                    format!(" 现在它放在 materials/materials/… 多套了一层，引擎读不到，实际不会生效；正确位置应是 materials/correction/{}。", f.key.rsplit('/').next().unwrap_or(""))
+                } else {
+                    String::new()
+                };
+                format!("颜色校正：颜色校正查找表（{ext}）：由地图里的 color_correction 实体的 filename 按路径加载，标准位置是 materials/correction/<名字>.raw（.pwl.raw 是配套的分段线性版本）。{typo}")
+            };
             right = right.child(
-                text("颜色校正：.vcc 是调色工程文件（游戏不读）；实际加载的是 materials/correction/ 下的 .raw / .pwl.raw 查找表。".to_owned())
+                text(cc_tip)
                     .font(TextStyle::new(10.5, 400.0))
                     .color(tok::text3())
                     .wrap(),
             );
         }
-        let (by_model, by_member) = companion_sets(g);
-        if let Some(model) = by_member.get(&f.key) {
+        if model_host {
+            right = right.child(
+                text("模型主件：同名 .vvd / .dx90.vtx / .dx80.vtx / .sw.vtx / .phy / .ani 按文件名配对，已列在下面「同一套文件」，点一个就能跳过去。".to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tok::text3())
+                    .wrap(),
+            );
+        }
+        if f.companion && !f.map {
+            right = right.child(
+                text("配套文件按文件名和 MDL 配对（.vvd / .dx90.vtx / .dx80.vtx / .sw.vtx / .phy / .ani），内容里不写路径，所以正文看不到引用边。".to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tok::text3())
+                    .wrap(),
+            );
+        }
+        if let Some(model) = set_model {
             if let Some(members) = by_model.get(model) {
                 right = right.child(
-                    text(format!("同一套文件（{}）", members.len()))
+                    text(format!("同一套文件 {}", members.len()))
                         .font(TextStyle::new(11.0, 600.0))
                         .color(tok::text3()),
                 );
                 for m in members {
                     let label = by_key.get(m.as_str()).map(|x| x.path.clone()).unwrap_or_else(|| m.clone());
                     let target = by_key.get(m.as_str()).map(|x| x.path.clone());
+                    let current = m == &f.key;
                     let mut item = row()
                         .w_full()
                         .gap(6.0)
                         .px(7.0)
                         .py(5.0)
                         .radius(5.0)
-                        .fill(tok::panel())
+                        .fill(if current { tok::hover_strong() } else { tok::panel() })
                         .border(1.0, tok::border());
                     if let Some(t) = target {
                         item = item
@@ -1178,10 +1448,11 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
                         .color(tok::text3()),
                 );
             }
-            for e in edges.iter().take(80) {
+            for e in edges.iter().take(300) {
                 let other = if outgoing { &e.to } else { &e.from };
                 let label = by_key.get(other.as_str()).map(|x| x.path.clone()).unwrap_or_else(|| other.clone());
                 let jump = by_key.get(other.as_str()).map(|x| x.path.clone());
+                let can_jump = jump.is_some();
                 let mut item = row()
                     .w_full()
                     .gap(6.0)
@@ -1197,10 +1468,28 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
                 }
                 item = item
                     .child(badge(ref_kind_text(&e.kind), ""))
-                    .child(text(label).font(TextStyle::new(10.5, 400.0).mono()).color(tok::text()).truncate());
+                    .child(text(label.clone()).font(TextStyle::new(10.5, 400.0).mono()).color(tok::text()).truncate());
+                if can_jump {
+                    item = item.child(
+                        text("跳转".to_owned())
+                            .font(TextStyle::new(9.5, 400.0))
+                            .color(tok::accent_text())
+                            .label(format!("点击跳到 {label}")),
+                    );
+                }
                 if let Some(emb) = &e.embedded_in {
-                    item = item.child(badge(&format!("内嵌于 {}", emb), "info"));
+                    item = item.child(
+                        badge("内嵌", "info").label(format!(
+                            "内嵌在 {emb} 的 pakfile 里，引擎加载地图时会自动挂载，不在 VPK 目录树里"
+                        )),
+                    );
                 } else if !e.resolved && e.vanilla_in.is_some() {
+                    item = item.child(
+                        badge("原版", "info")
+                            .label(format!("游戏原版自带的文件（{}），不在包里是正常的", e.vanilla_in.as_deref().unwrap_or("原版"))),
+                    );
+                } else if !e.resolved {
+                    item = item.child(badge("缺失", "bad").label("包里没有这个文件，原版也没有"));
                     item = item.child(badge("原版", "info"));
                 } else if !e.resolved {
                     item = item.child(badge("缺失", "bad"));
@@ -1256,10 +1545,12 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
 
     let header = row()
         .w_full()
-        .px(22.0)
-        .py(13.0)
+        .px(26.0)
+        .pt(18.0)
+        .pb(12.0)
         .center_y()
         .justify_between()
+        .gap(10.0)
         .child(
             col()
                 .gap(3.0)
@@ -1267,7 +1558,7 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
                 .grow(1.0)
                 .child(
                     text("质检结果".to_owned())
-                        .font(TextStyle::new(14.0, 650.0))
+                        .font(TextStyle::new(14.5, 600.0))
                         .color(tok::text()),
                 )
                 .child(
@@ -1276,8 +1567,8 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
                         m.custom_title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&m.title),
                         m.key
                     ))
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(tok::text3())
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(tok::text2())
                         .truncate(),
                 ),
         )
@@ -1288,17 +1579,17 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
                 .radius(7.0)
                 .hover_fill(tok::hover_strong())
                 .cursor(rune::Cursor::Pointer)
-                .label("关闭质检结果".to_owned())
+                .label("关闭 (Esc)".to_owned())
                 .on_press(|s: &mut App, _tx: &mut Tx| s.detail_qc_open = false)
-                .child(icon(&X, 15.0).color(tok::text2())),
+                .child(icon(&X, 16.0).color(tok::text2())),
         );
 
     let mut dialog = col()
         .key("qc-dialog")
-        .w(1100.0)
-        .max_w((s.win_w as f32 - 48.0).max(420.0))
-        .h(660.0)
-        .max_h((s.win_h as f32 - 48.0).max(360.0))
+        .w(1120.0)
+        .max_w((s.win_w as f32 - 64.0).max(420.0))
+        .h(680.0)
+        .max_h((s.win_h as f32 - 64.0).max(360.0))
         .radius(14.0)
         .fill(tok::panel())
         .border(1.0, tok::border_strong())
@@ -1314,23 +1605,20 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
         .on_escape(|s: &mut App, _tx: &mut Tx| s.detail_qc_open = false)
         .child(header);
 
-    // 基础 / 详细 页签
-    let mut tabs = row().w_full().gap(4.0).px(22.0).border_sides([0.0, 0.0, 1.0, 0.0], tok::border());
-    let has_weapon = s
-        .qc_weapon_report
-        .as_ref()
-        .map(|r| r.is_weapon && !r.weapons.is_empty())
-        .unwrap_or(false);
+    // 基础 / 详细 / 武器 页签：对齐主线 .qc-tabs / .qc-tab / .qc-tab-badge
+    let mut tabs = row().w_full().gap(4.0).px(26.0).border_sides([0.0, 0.0, 1.0, 0.0], tok::border());
+    let has_weapon = s.qc_weapon_report.as_ref().map(|r| r.is_weapon).unwrap_or(false);
     let weapon_count = s.qc_weapon_report.as_ref().map(|r| r.weapons.len()).unwrap_or(0);
     let mut tab_list: Vec<(u8, &str)> = vec![(0u8, "基础"), (1u8, "详细")];
     if has_weapon {
         tab_list.push((2u8, "武器"));
     }
+    let tab = if s.qc_ui.tab == 2 && !has_weapon { 0 } else { s.qc_ui.tab };
     for (i, name) in tab_list {
-        let active = s.qc_ui.tab == i;
+        let active = tab == i;
         let mut t = row()
-            .h(36.0)
-            .px(12.0)
+            .h(34.0)
+            .px(14.0)
             .gap(5.0)
             .center_y()
             .cursor(rune::Cursor::Pointer)
@@ -1343,14 +1631,14 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
             })
             .child(
                 text(name.to_owned())
-                    .font(TextStyle::new(12.0, if active { 650.0 } else { 400.0 }))
+                    .font(TextStyle::new(12.0, if active { 600.0 } else { 400.0 }))
                     .color(if active { tok::text() } else { tok::text2() }),
             );
         if i == 1 && redundant_cnt > 0 {
-            t = t.child(badge(&redundant_cnt.to_string(), "warn"));
+            t = t.child(badge(&redundant_cnt.to_string(), "tab_warn").ml(5.0));
         }
         if i == 2 && weapon_count > 0 {
-            t = t.child(badge(&weapon_count.to_string(), "accent"));
+            t = t.child(badge(&weapon_count.to_string(), "tab_accent").ml(5.0));
         }
         if active {
             t = t.border_sides([0.0, 0.0, 2.0, 0.0], tok::accent());
@@ -1360,61 +1648,71 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
     dialog = dialog.child(tabs);
 
     let mut content: El;
-    match &report {
-        Some(_) if s.qc_ui.tab == 2 => {
-            content = crate::views::qc_weapon::weapon_page(s, k);
-        }
-        Some(r) => {
-            if s.qc_ui.tab == 1 {
-                if let Some(g) = r.graph.as_ref() {
-                    content = detail_page(g, r.scope.as_ref(), &s.qc_ui, k);
+    if tab == 2 {
+        content = crate::views::qc_weapon::weapon_page(s, k);
+    } else {
+        match &report {
+            Some(r) => {
+                if tab == 1 {
+                    if let Some(g) = r.graph.as_ref() {
+                        content = detail_page(g, r.scope.as_ref(), &s.qc_ui, k);
+                    } else {
+                        content = col().w_full().grow(1.0).center().child(
+                            text("这份质检记录还没有引用图，点右下角「重新质检」生成。".to_owned())
+                                .font(TextStyle::new(12.5, 400.0))
+                                .color(tok::text3()),
+                        );
+                    }
                 } else {
-                    content = col().w_full().grow(1.0).center().child(
-                        text("这份质检记录还没有引用图，点右下角「重新质检」生成。".to_owned())
-                            .font(TextStyle::new(12.0, 400.0))
-                            .color(tok::text3()),
-                    );
+                    content = basic_page(r, m, k);
                 }
-            } else {
-                content = basic_page(r, m, k);
             }
-        }
-        None => {
-            content = col().w_full().grow(1.0).center().child(
-                text("这个包还没有质检记录，点右下角「立即质检」检查这个包。".to_owned())
-                    .font(TextStyle::new(12.0, 400.0))
-                    .color(tok::text3()),
-            );
+            None => {
+                content = col().w_full().grow(1.0).center().child(
+                    text(if busy { "正在读取 VPK 目录树…" } else { "这个包还没有质检记录。" }.to_owned())
+                        .font(TextStyle::new(12.5, 400.0))
+                        .color(tok::text3()),
+                );
+            }
         }
     }
     content = content.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
     dialog = dialog.child(content);
 
     let ridx = idx;
+    let rerun_label = if busy {
+        "质检中…"
+    } else if report.is_some() {
+        "重新质检"
+    } else {
+        "立即质检"
+    };
     dialog = dialog.child(
         row()
             .w_full()
             .center_y()
             .justify_between()
-            .px(22.0)
-            .py(11.0)
+            .gap(10.0)
+            .px(26.0)
+            .pt(12.0)
+            .pb(14.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], tok::border())
             .child(
                 text(
-                    if s.qc_ui.tab == 2 {
+                    if tab == 2 {
                         "武器改动 · 射速 / 伤害没改时取原版游戏数据，改了取 MOD 的 · 试听按实际射击循环连发（含拉栓 / 装填）"
                     } else {
                         "目录树 + 引用关系 · 配套文件按「主件 / 配套」成套标记"
                     }
                     .to_owned(),
                 )
-                .font(TextStyle::new(10.5, 400.0))
+                .font(TextStyle::new(11.0, 400.0))
                 .color(tok::text3())
                 .truncate(),
             )
             .child(
                 row()
-                    .gap(8.0)
+                    .gap(6.0)
                     .child(
                         row()
                             .h(28.0)
@@ -1424,10 +1722,10 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
                             .fill(tok::fill())
                             .border(1.0, tok::border_strong())
                             .cursor(rune::Cursor::Pointer)
-                            .label(if busy { "质检中" } else { "重新质检" }.to_owned())
+                            .label(rerun_label.to_owned())
                             .on_press(move |s: &mut App, _tx: &mut Tx| s.detail_verify(ridx))
                             .child(
-                                text(if busy { "质检中…" } else if report.is_some() { "重新质检" } else { "立即质检" }.to_owned())
+                                text(rerun_label.to_owned())
                                     .font(TextStyle::new(11.5, 500.0))
                                     .color(tok::text()),
                             ),

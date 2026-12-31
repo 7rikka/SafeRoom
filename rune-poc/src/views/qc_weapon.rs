@@ -224,10 +224,17 @@ pub fn ensure_report(s: &mut App) {
     let root = s.active_lib_root();
     match weapons::report(&root, &key) {
         Ok(r) => {
+            // 主线 watch(hasWeaponTab)：武器页签消失时退回基础页签
+            if !r.is_weapon && s.qc_ui.tab == 2 {
+                s.qc_ui.tab = 0;
+            }
             s.qc_weapon_report = Some(r);
             s.qc_weapon_sel = 0;
         }
         Err(e) => {
+            if s.qc_ui.tab == 2 {
+                s.qc_ui.tab = 0;
+            }
             s.qc_weapon_report = Some(WeaponReport::default());
             s.toast_err(e.to_string());
         }
@@ -667,89 +674,142 @@ pub fn audition_bar(s: &App, _k: &Kit) -> El {
 /* 武器页签                                                            */
 /* ------------------------------------------------------------------ */
 
-fn stat_chip(label: &str, st: &Option<StatVal>) -> Option<El> {
-    let st = st.as_ref()?;
-    let src_mod = st.source == "mod";
-    let mut r = row()
-        .h(24.0)
-        .px(8.0)
-        .center_y()
-        .gap(5.0)
-        .radius(7.0)
-        .fill(if src_mod { tok::accent_soft() } else { tok::fill() })
-        .border(1.0, if src_mod { tok::accent_line() } else { tok::border() })
-        .child(
-            text(label.to_owned())
-                .font(TextStyle::new(10.5, 400.0))
-                .color(tok::text3()),
-        )
-        .child(
-            text(st.value.clone())
-                .font(TextStyle::new(11.0, 650.0).mono())
-                .color(tok::text()),
-        );
-    if src_mod {
-        r = r.child(chip("MOD", tok::accent_text(), tok::accent_soft(), tok::accent_line()));
-    } else if st.vanilla.as_deref().map(|v| v != st.value).unwrap_or(false) {
-        r = r.child(chip("原版", tok::text3(), tok::fill(), tok::border()));
-    }
-    Some(r)
+fn num_of(v: Option<&str>) -> Option<f64> {
+    v?.trim().parse::<f64>().ok()
 }
 
-fn change_row(label: &str, key: &str, vanilla: Option<&str>, current: Option<&str>) -> El {
-    let cur = current.unwrap_or("—");
-    let van = vanilla.unwrap_or("—");
-    // 数值列常规色，只有数值增减才用红 / 绿箭头（对齐 7e54f32）
-    let mut tone = tok::text();
-    let mut arrow = String::new();
-    if let (Some(a), Some(b)) = (
-        current.and_then(|v| v.parse::<f64>().ok()),
-        vanilla.and_then(|v| v.parse::<f64>().ok()),
-    ) {
-        if b > a {
-            tone = tok::ok_text();
-            arrow = format!(" ↓ {:.4}", b - a);
-        } else if b < a {
-            tone = tok::danger_text();
-            arrow = format!(" ↑ {:.4}", a - b);
-        }
+/// 对齐主线 dirOf：当前值比原版大 → up（红 ↑），小 → down（绿 ↓）
+fn dir_of(current: Option<&str>, base: Option<&str>) -> Option<&'static str> {
+    let a = num_of(base)?;
+    let b = num_of(current)?;
+    if a == b {
+        None
+    } else if b > a {
+        Some("up")
+    } else {
+        Some("down")
     }
-    let arrow = arrow.trim_end_matches('0').trim_end_matches('.').to_owned();
+}
+
+fn arrow_el(dir: Option<&'static str>) -> El {
+    match dir {
+        Some("up") => text("↑".to_owned())
+            .font(TextStyle::new(11.0, 700.0))
+            .color(tok::danger_text())
+            .label("比原版增加".to_owned()),
+        Some("down") => text("↓".to_owned())
+            .font(TextStyle::new(11.0, 700.0))
+            .color(tok::ok_text())
+            .label("比原版减少".to_owned()),
+        _ => text(String::new()).font(TextStyle::new(11.0, 700.0)),
+    }
+}
+
+/// 关键数值格，对齐主线 `.qc-wstat`
+fn stat_chip(label: &str, st: &Option<StatVal>, unit: &str, extra: &str) -> Option<El> {
+    let st = st.as_ref()?;
+    let src_mod = st.source == "mod";
+    let dir = if src_mod {
+        dir_of(Some(&st.value), st.vanilla.as_deref())
+    } else {
+        None
+    };
+    let title = if src_mod {
+        if let Some(v) = &st.vanilla {
+            format!("MOD 改成 {}（原版 {}）", st.value, v)
+        } else {
+            format!("MOD 值 {}", st.value)
+        }
+    } else {
+        format!("原版值 {}（MOD 没改）", st.value)
+    };
+    let main = row()
+        .w_full()
+        .center_y()
+        .gap(5.0)
+        .child(text(label.to_owned()).font(TextStyle::new(10.5, 400.0)).color(tok::text3()))
+        .child(
+            row()
+                .gap(1.0)
+                .center_y()
+                .child(
+                    text(format!("{}{}", st.value, unit))
+                        .font(TextStyle::new(12.0, 600.0).mono())
+                        .color(tok::text()),
+                )
+                .child(arrow_el(dir)),
+        )
+        .child(
+            text(if src_mod { "MOD" } else { "原版" }.to_owned())
+                .font(TextStyle::new(9.5, 500.0))
+                .color(if src_mod { tok::accent_text() } else { tok::text3() }),
+        );
+    let mut cell = col()
+        .w(152.0)
+        .gap(2.0)
+        .px(9.0)
+        .py(7.0)
+        .radius(7.0)
+        .fill(tok::panel())
+        .border(1.0, tok::border())
+        .label(title)
+        .child(main);
+    if !extra.is_empty() {
+        cell = cell.child(
+            text(extra.to_owned())
+                .font(TextStyle::new(9.5, 400.0))
+                .color(tok::text3())
+                .truncate(),
+        );
+    }
+    Some(cell)
+}
+
+/// 改动内容四列表格的一行：项目 / 参数 / 原版 / MOD 当前
+fn change_row(label: &str, key: &str, vanilla: Option<&str>, current: Option<&str>) -> El {
+    let cur = current.unwrap_or("（已删除）");
+    let van = vanilla.unwrap_or("（无）");
+    let dir = dir_of(current, vanilla);
     row()
         .w_full()
         .gap(10.0)
         .items_center()
-        .px(9.0)
-        .py(6.0)
-        .radius(7.0)
-        .fill(tok::fill_soft())
+        .py(3.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], tok::border())
+        .child(text(label.to_owned()).font(TextStyle::new(11.0, 400.0)).color(tok::text()).w(130.0).truncate())
         .child(
-            col()
-                .w(150.0)
-                .gap(1.0)
-                .child(text(label.to_owned()).font(TextStyle::new(11.5, 550.0)).color(tok::text()))
-                .child(text(key.to_owned()).font(TextStyle::new(9.5, 400.0).mono()).color(tok::text3())),
+            text(key.to_owned())
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(tok::text2())
+                .w(170.0)
+                .truncate()
+                .label(key.to_owned()),
         )
         .child(
-            col()
-                .w(100.0)
-                .gap(1.0)
-                .child(text("原版".to_owned()).font(TextStyle::new(9.0, 400.0)).color(tok::text3()))
-                .child(text(van.to_owned()).font(TextStyle::new(11.0, 400.0).mono()).color(tok::text2())),
-        )
-        .child(
-            col()
+            text(van.to_owned())
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(tok::text2())
                 .w(0.0)
                 .grow(1.0)
-                .gap(1.0)
-                .child(text("MOD".to_owned()).font(TextStyle::new(9.0, 400.0)).color(tok::text3()))
+                .min_w(0.0)
+                .truncate()
+                .label(van.to_owned()),
+        )
+        .child(
+            row()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .center_y()
                 .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(text(cur.to_owned()).font(TextStyle::new(11.0, 600.0).mono()).color(tok::text()))
-                        .child(text(arrow).font(TextStyle::new(10.5, 600.0).mono()).color(tone)),
-                ),
+                    text(cur.to_owned())
+                        .font(TextStyle::new(10.5, 400.0).mono())
+                        .color(if current.is_none() { tok::text3() } else { tok::text2() })
+                        .truncate()
+                        .label(cur.to_owned()),
+                )
+                .child(arrow_el(dir)),
         )
 }
 
@@ -959,7 +1019,7 @@ fn sound_row(s: &App, info_key: &str, wi: usize, snd: &WeaponSound, si: usize) -
     }
     let mut waves = row().w_full().gap(5.0).flex_wrap();
     if snd.waves.is_empty() && !snd.missing {
-        waves = waves.child(text("没有 wave".to_owned()).font(TextStyle::new(10.0, 400.0)).color(tok::text3()));
+        waves = waves.child(text("事件表里没写 wave".to_owned()).font(TextStyle::new(10.5, 400.0)).color(tok::text3()));
     }
     for w in &snd.waves {
         let missing = w.source == "missing";
@@ -992,20 +1052,20 @@ fn sound_row(s: &App, info_key: &str, wi: usize, snd: &WeaponSound, si: usize) -
         .child(waves)
 }
 
-/// 武器页签主体（在质检弹窗 1100 宽的滚动内容区里）。
+/// 武器页签主体（对齐主线 `.qc-weapon` / `.qc-wtabs` / `.qc-wcard`）。
 pub fn weapon_page(s: &App, k: &Kit) -> El {
     let Some(report) = s.qc_weapon_report.as_ref() else {
-        return col().w_full().gap(10.0).px(22.0).py(16.0).child(
+        return col().w_full().gap(10.0).px(26.0).py(16.0).child(
             text("正在解析武器改动…".to_owned())
-                .font(TextStyle::new(12.0, 400.0))
+                .font(TextStyle::new(12.5, 400.0))
                 .color(tok::text3()),
         );
     };
-    let mut body = col().w_full().gap(12.0).px(22.0).py(14.0);
+    let mut body = col().w_full().gap(10.0).px(26.0).pt(14.0).pb(18.0);
     if let Some(note) = &report.note {
         body = body.child(
             text(note.clone())
-                .font(TextStyle::new(11.0, 400.0))
+                .font(TextStyle::new(11.5, 400.0))
                 .color(tok::warn_text())
                 .wrap(),
         );
@@ -1013,21 +1073,31 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
     if report.weapons.is_empty() {
         body = body.child(
             text("没有解析到改了哪些武器。".to_owned())
-                .font(TextStyle::new(12.0, 400.0))
+                .font(TextStyle::new(12.5, 400.0))
                 .color(tok::text3()),
         );
         return body;
     }
     let sel = s.qc_weapon_sel.min(report.weapons.len() - 1);
-    // 多把武器：二级页签切换
+    // 多把武器：二级页签 .qc-wtabs，底部分隔线，数字圆角计数
     if report.weapons.len() > 1 {
-        let mut tabs = row().w_full().flex_wrap().gap(5.0);
+        let mut tabs = row()
+            .w_full()
+            .flex_wrap()
+            .gap(5.0)
+            .pb(8.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], tok::border());
         for (i, w) in report.weapons.iter().enumerate() {
             let on = i == sel;
             let n = w.changes.len();
+            let tip = if n > 0 {
+                format!("{} · 改了 {} 项", w.script, n)
+            } else {
+                w.script.clone()
+            };
             tabs = tabs.child(
                 row()
-                    .h(28.0)
+                    .h(26.0)
                     .px(10.0)
                     .center_y()
                     .gap(5.0)
@@ -1035,7 +1105,7 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
                     .fill(if on { tok::accent_soft() } else { tok::fill() })
                     .border(1.0, if on { tok::accent_line() } else { tok::border() })
                     .cursor(rune::Cursor::Pointer)
-                    .label(w.name.clone())
+                    .label(tip)
                     .on_press(move |s: &mut App, _tx: &mut Tx| {
                         s.qc_weapon_sel = i;
                         s.qc_fire_pick.clear();
@@ -1043,13 +1113,22 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
                     })
                     .child(
                         text(w.name.clone())
-                            .font(TextStyle::new(11.5, if on { 650.0 } else { 450.0 }))
+                            .font(TextStyle::new(11.5, if on { 600.0 } else { 400.0 }))
                             .color(if on { tok::accent_text() } else { tok::text2() }),
                     )
                     .children(if n > 0 {
-                        vec![text(n.to_string())
-                            .font(TextStyle::new(10.0, 400.0).mono())
-                            .color(tok::text3())]
+                        vec![row()
+                            .h(15.0)
+                            .min_w(16.0)
+                            .px(4.0)
+                            .center()
+                            .radius(999.0)
+                            .fill(if on { tok::panel() } else { tok::hover_strong() })
+                            .child(
+                                text(n.to_string())
+                                    .font(TextStyle::new(9.5, 500.0).mono())
+                                    .color(if on { tok::accent_text() } else { tok::text3() }),
+                            )]
                     } else {
                         Vec::new()
                     }),
@@ -1058,24 +1137,66 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
         body = body.child(tabs);
     }
     let info = &report.weapons[sel];
-    // 头部：武器名 + 脚本 + 标记 + 脚本比对按钮
-    let mut badges = row().gap(5.0).center_y();
+    // .qc-wcard：当前选中武器的一张独立卡片
+    let mut card = col()
+        .w_full()
+        .gap(10.0)
+        .px(14.0)
+        .pt(12.0)
+        .pb(14.0)
+        .radius(10.0)
+        .fill(tok::fill())
+        .border(1.0, tok::border());
+
+    // 卡片头：名称 / printname / 脚本路径 + 右侧标签与「脚本比对」动作按钮
+    let mut wtags = row().gap(5.0).center_y().flex_wrap();
     if info.custom {
-        badges = badges.child(chip("MOD 新增脚本", tok::accent_text(), tok::accent_soft(), tok::accent_line()));
+        wtags = wtags.child(chip(
+            "自定义脚本",
+            tok::text2(),
+            tok::hover_strong(),
+            tok::border(),
+        ));
+    } else if info.script_changed {
+        let script = info.script.clone();
+        let name = info.name.clone();
+        wtags = wtags.child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .gap(4.0)
+                .radius(7.0)
+                .fill(tok::panel())
+                .border(1.0, tok::warn_line())
+                .cursor(rune::Cursor::Pointer)
+                .label(format!(
+                    "打开独立窗口，比对原版脚本与当前 MOD 脚本的差异（差异行淡黄色高亮）：{}",
+                    script
+                ))
+                .on_press(move |s: &mut App, tx: &mut Tx| open_diff(s, tx, &script, &name))
+                .child(icon(&COPY, 12.0).color(tok::warn_text()))
+                .child(
+                    text("脚本比对".to_owned())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tok::warn_text()),
+                ),
+        );
     }
     if info.sound_only {
-        badges = badges.child(chip("只替换了声音", tok::info_text(), tok::info_soft(), tok::info_line()));
+        wtags = wtags.child(chip(
+            "仅替换声音",
+            tok::info_text(),
+            tok::info_soft(),
+            tok::info_line(),
+        ));
     }
-    if info.script_changed {
-        badges = badges.child(chip("脚本有改动", tok::warn_text(), tok::warn_soft(), tok::warn_line()));
-    }
-    let script = info.script.clone();
-    let name = info.name.clone();
-    body = body.child(
+    card = card.child(
         row()
             .w_full()
             .gap(10.0)
             .items_center()
+            .flex_wrap()
             .child(
                 col()
                     .grow(1.0)
@@ -1083,102 +1204,137 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
                     .gap(3.0)
                     .child(
                         row()
-                            .gap(7.0)
+                            .gap(8.0)
                             .center_y()
                             .flex_wrap()
                             .child(
                                 text(info.name.clone())
-                                    .font(TextStyle::new(15.0, 700.0))
+                                    .font(TextStyle::new(13.5, 600.0))
                                     .color(tok::text()),
                             )
-                            .child(badges),
-                    )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
+                            .children(if info.print_name.is_empty() || info.print_name == info.name {
+                                Vec::new()
+                            } else {
+                                vec![text(info.print_name.clone())
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(tok::text3())]
+                            })
                             .child(
                                 text(info.script.clone())
-                                    .font(TextStyle::new(10.0, 400.0).mono())
-                                    .color(tok::text3()),
-                            )
-                            .child(
-                                text(info.print_name.clone())
-                                    .font(TextStyle::new(10.5, 400.0))
-                                    .color(tok::text3()),
+                                    .font(TextStyle::new(10.5, 400.0).mono())
+                                    .color(tok::text3())
+                                    .label(info.script.clone()),
                             ),
                     ),
             )
-            .child(
-                row()
-                    .h(28.0)
-                    .px(10.0)
-                    .center_y()
-                    .gap(5.0)
-                    .radius(7.0)
-                    .fill(tok::fill())
-                    .border(1.0, tok::border_strong())
-                    .cursor(rune::Cursor::Pointer)
-                    .label(format!("脚本比对 · {script}"))
-                    .on_press(move |s: &mut App, tx: &mut Tx| open_diff(s, tx, &script, &name))
-                    .child(icon(&COPY, 11.0).color(tok::text2()))
-                    .child(text("脚本比对".to_owned()).font(TextStyle::new(11.0, 550.0)).color(tok::text())),
-            ),
+            .child(wtags),
     );
 
-    // 关键数值
-    let mut stats = row().w_full().flex_wrap().gap(6.0);
-    for (label, st) in [
-        ("伤害", &info.stats.damage),
-        ("射击间隔", &info.stats.cycle_time),
-        ("弹匣", &info.stats.clip_size),
-        ("装填", &info.stats.reload_duration),
-        ("弹丸", &info.stats.bullets),
+    // 关键数值（对齐主线 statCells：单位、↑↓、MOD / 原版来源、射速附加说明）
+    let ct = num_of(info.stats.cycle_time.as_ref().map(|v| v.value.as_str()));
+    let auto_reload = info.fire_cycle.as_ref().map(|c| c.auto_reload).unwrap_or(false);
+    let fire_sec = (ct.unwrap_or(0.1).max(info.fire_cycle.as_ref().and_then(|c| c.interval).unwrap_or(0.0) as f64))
+        .clamp(0.03, 30.0);
+    let cycle_extra = ct.filter(|v| *v > 0.0).map(|v| {
+        if auto_reload {
+            format!("单发装填，实际约 {} 发/分（{} 秒/发）", (60.0 / fire_sec).round(), fire_sec)
+        } else {
+            format!("约 {} 发/分", (60.0 / v).round())
+        }
+    }).unwrap_or_default();
+    let mut stats = row().w_full().flex_wrap().gap(8.0);
+    for (label, st, unit, extra) in [
+        ("伤害", &info.stats.damage, "", String::new()),
+        ("射击间隔", &info.stats.cycle_time, "秒", cycle_extra),
+        ("弹匣容量", &info.stats.clip_size, "发", String::new()),
+        ("单发装填", &info.stats.reload_duration, "秒", String::new()),
+        ("弹丸数", &info.stats.bullets, "颗", String::new()),
     ] {
-        if let Some(c) = stat_chip(label, st) {
-            stats = stats.child(c);
+        let valid = label != "弹匣容量"
+            && label != "单发装填"
+            || st.as_ref().is_some_and(|v| num_of(Some(&v.value)).is_some_and(|n| n > 0.0));
+        if valid {
+            if let Some(c) = stat_chip(label, st, unit, &extra) {
+                stats = stats.child(c);
+            }
         }
     }
-    body = body.child(stats);
+    card = card.child(stats);
 
     // 试听台
     if let Some(console) = audition_console(s, info, sel, k) {
-        body = body.child(console);
+        card = card.child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .mt(2.0)
+                .px(10.0)
+                .pt(9.0)
+                .pb(10.0)
+                .radius(8.0)
+                .fill(tok::panel())
+                .border(1.0, tok::accent_line())
+                .child(console),
+        );
     }
 
+    // 改动内容：项目 / 参数 / 原版 / MOD 当前 四列表格
+    let mut changes = col().w_full().gap(8.0).mt(2.0);
+    changes = changes.child(
+        text("改动内容".to_owned())
+            .font(TextStyle::new(11.0, 600.0))
+            .color(tok::text2()),
+    );
     if info.custom {
-        body = body.child(
+        changes = changes.child(
             text("MOD 新增的武器脚本，原版没有同名脚本，无法逐项对比。".to_owned())
                 .font(TextStyle::new(11.0, 400.0))
                 .color(tok::text3()),
         );
     } else if info.changes.is_empty() {
-        body = body.child(
-            text("脚本没有字段差异（只替换了声音或模型）。".to_owned())
+        changes = changes.child(
+            text("脚本字段和原版完全一致（数值、特效等都没改）。".to_owned())
                 .font(TextStyle::new(11.0, 400.0))
                 .color(tok::text3()),
         );
     } else {
-        let mut table = col().w_full().gap(4.0);
+        changes = changes.child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .pb(4.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], tok::border())
+                .child(text("项目".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text3()).w(130.0))
+                .child(text("参数".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text3()).w(170.0))
+                .child(text("原版".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text3()).w(0.0).grow(1.0))
+                .child(text("MOD 当前".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text3()).w(0.0).grow(1.0)),
+        );
         for c in &info.changes {
-            table = table.child(change_row(
+            changes = changes.child(change_row(
                 &c.label,
                 &c.key,
                 c.vanilla.as_deref(),
                 c.current.as_deref(),
             ));
         }
-        body = body
-            .child(
-                text(format!("脚本改动 · {}", info.changes.len()))
-                    .font(TextStyle::new(12.0, 650.0))
-                    .color(tok::text()),
-            )
-            .child(table);
     }
+    card = card.child(changes);
 
     // 声音事件：按角色分组，每条一个 ▶ 试听按钮
-    if !info.sounds.is_empty() {
+    let mut sounds_col = col().w_full().gap(8.0).mt(2.0);
+    sounds_col = sounds_col.child(
+        text(format!("声音（{}）", info.sounds.len()))
+            .font(TextStyle::new(11.0, 600.0))
+            .color(tok::text2()),
+    );
+    if info.sounds.is_empty() {
+        sounds_col = sounds_col.child(
+            text("没找到这把武器的声音事件。".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(tok::text3()),
+        );
+    } else {
         let mut list = col().w_full().gap(5.0);
         for (gname, idxs) in playback::qc_sound_groups(info) {
             list = list.child(
@@ -1189,12 +1345,7 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
                     .mt(4.0)
                     .child(
                         text(gname)
-                            .font(TextStyle::new(10.5, 600.0))
-                            .color(tok::text3()),
-                    )
-                    .child(
-                        text(idxs.len().to_string())
-                            .font(TextStyle::new(9.5, 400.0).mono())
+                            .font(TextStyle::new(11.0, 600.0))
                             .color(tok::text3()),
                     ),
             );
@@ -1204,24 +1355,10 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
                 }
             }
         }
-        body = body
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        text("声音".to_owned())
-                            .font(TextStyle::new(12.0, 650.0))
-                            .color(tok::text()),
-                    )
-                    .child(
-                        text(info.sounds.len().to_string())
-                            .font(TextStyle::new(10.0, 400.0).mono())
-                            .color(tok::text3()),
-                    ),
-            )
-            .child(list);
+        sounds_col = sounds_col.child(list);
     }
+    card = card.child(sounds_col);
+    body = body.child(card);
     body
 }
 /* ------------------------------------------------------------------ */
