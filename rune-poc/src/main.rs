@@ -23,6 +23,7 @@ mod accel;
 mod error;
 mod kv;
 mod qc;
+mod qc_engine;
 mod weapons;
 mod weapon_res;
 mod playback;
@@ -1316,8 +1317,40 @@ impl App {
             };
         }
         let root = self.active_lib_root();
+        let game_dir = self.settings.game_dir();
         let slot = self.detail_check_slot.clone();
         std::thread::spawn(move || {
+            crate::qc_engine::vanilla::init(game_dir.as_deref());
+            // 与主线 `mod_qc` 同源：按合集作用域生成 v43 质检报告并落盘到
+            // `<MOD 目录>/meta.json`，质检弹窗「立即质检」才会刷出基础/详细/武器三页。
+            if let Ok(vpk_path) = crate::qc::resolve_inside(&root, &key) {
+                let plan = crate::qc_engine::qc::plan(&root, &key);
+                let want = crate::qc_engine::qc::file_key(&key);
+                let mut found = None;
+                for (file, rep, ok) in crate::qc_engine::qc::refresh_scope(&root, &plan) {
+                    if crate::qc_engine::qc::file_key(&file) == want {
+                        found = Some((rep, ok));
+                        break;
+                    }
+                }
+                let (report, stored) = match found {
+                    Some((rep, ok)) => (rep, ok),
+                    None => (crate::qc_engine::qc::run(&vpk_path), false),
+                };
+                if !stored {
+                    let (sz, mt) = crate::qc_engine::addons::file_stamp(&vpk_path);
+                    crate::qc_engine::addons::store_qc(&vpk_path, &root, &report, sz, mt);
+                }
+                debug_console::info(
+                    "qc",
+                    format!(
+                        "质检 {key}：{}（{} 个文件，{} 条结论）",
+                        report.verdict,
+                        report.counts.file_count,
+                        report.issues.len()
+                    ),
+                );
+            }
             let mc = audit::inspect(&root, &key, &title, size, true, false);
             let summary = mc
                 .steps

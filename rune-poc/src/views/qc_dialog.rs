@@ -1438,14 +1438,15 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
                             .px(12.0)
                             .center_y()
                             .radius(7.0)
-                            .fill(tok::accent())
+                            .fill(tok::fill())
+                            .border(1.0, tok::border_strong())
                             .cursor(rune::Cursor::Pointer)
                             .label("关闭".to_owned())
                             .on_press(|s: &mut App, _tx: &mut Tx| s.detail_qc_open = false)
                             .child(
                                 text("关闭".to_owned())
-                                    .font(TextStyle::new(11.5, 600.0))
-                                    .color(tok::accent_text()),
+                                    .font(TextStyle::new(11.5, 500.0))
+                                    .color(tok::text()),
                             ),
                     ),
             ),

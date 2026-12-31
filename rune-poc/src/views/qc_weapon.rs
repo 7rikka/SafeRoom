@@ -486,8 +486,8 @@ pub fn action_btn(label: String, primary: bool) -> El {
         .label(label.clone());
     if primary {
         b.fill(tok::accent())
-            .border(1.0, tok::accent_line())
-            .child(text(label).font(TextStyle::new(11.0, 600.0)).color(tok::accent_text()))
+            .border(1.0, tok::accent_deep())
+            .child(text(label).font(TextStyle::new(11.0, 600.0)).color(Color::WHITE))
     } else {
         b.fill(tok::fill())
             .border(1.0, tok::border_strong())
