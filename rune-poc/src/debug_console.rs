@@ -399,20 +399,21 @@ fn fmt_size(n: u64) -> String {
 // 视图
 // ============================================================================
 
-/// 缓存面板展开 / 收起过渡：淡入并轻微下移；退出时保留布局槽位平滑收拢，
-/// 让下方日志列表跟着一起滑动，而不是瞬间跳上去。
+/// 缓存面板展开 / 收起过渡：「作者缓存」与「全部缓存」共用同一套对称动效——
+/// 同一时长、同一缓动（EASE_IN_OUT）与镜像的 6pt 垂直位移 + 淡入淡出；
+/// 退出时保留布局槽位平滑收拢，让下方内容跟着一起滑动，而不是瞬间跳位。
 fn cache_panel_motion(s: &App) -> (Transition, Anim, Anim) {
     let ms = s.applied.motion_ms.min(220);
     if ms == 0 {
         return (Transition::none(), Anim::INSTANT, Anim::INSTANT);
     }
-    let secs = ms as f32 / 1000.0;
+    let motion = Anim::new(Curve::tween(ms as f32 / 1000.0, Easing::EASE_IN_OUT));
     (
         Transition::opacity()
             .combined(Transition::offset(0.0, -6.0))
             .hold_layout(),
-        Anim::new(Curve::tween(secs, Easing::EASE_OUT)),
-        Anim::new(Curve::tween(secs * 0.8, Easing::EASE_IN)),
+        motion,
+        motion,
     )
 }
 
