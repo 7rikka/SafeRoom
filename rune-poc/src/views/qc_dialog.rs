@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rune::{Color, El, ScrollSpec, Shadow, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Anim, Color, Curve, Easing, El, ScrollSpec, Shadow, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 use serde::Deserialize;
 
@@ -1571,6 +1571,18 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
     body
 }
 
+/// 质检页签切换过渡：淡入 + 淡出，进出同一时长与缓动，跟随系统动效设置。
+/// `Transition::opacity()` 默认 `pop_layout = true`：退出的旧页立刻离开布局流、原地淡出，
+/// 新页同时淡入，避免在纵向列里两份内容叠着把弹窗高度撑跳一下。
+fn qc_tab_motion(s: &App) -> (Transition, Anim, Anim) {
+    let ms = s.applied.motion_ms.min(180);
+    if ms == 0 {
+        return (Transition::none(), Anim::INSTANT, Anim::INSTANT);
+    }
+    let anim = Anim::new(Curve::tween(ms as f32 / 1000.0, Easing::EASE_IN_OUT));
+    (Transition::opacity(), anim, anim)
+}
+
 /// 质检明细弹窗（压在详情抽屉之上，对应主线 QcDialog.vue）
 pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
     if !s.detail_qc_open {
@@ -1720,7 +1732,14 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
             }
         }
     }
-    content = content.grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
+    let (tab_t, tab_in, tab_out) = qc_tab_motion(s);
+    content = content
+        .key(format!("qc-page-{tab}"))
+        .grow(1.0)
+        .min_h(0.0)
+        .transition(tab_t)
+        .transition_motion(tab_in, tab_out)
+        .scroll(ScrollSpec { stick_bottom: false });
     dialog = dialog.child(content);
 
     let ridx = idx;
