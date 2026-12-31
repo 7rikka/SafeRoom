@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{Cx, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Anim, Curve, Cx, Easing, El, ScrollSpec, TextStyle, Transition, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::icons::CHECK;
@@ -399,6 +399,23 @@ fn fmt_size(n: u64) -> String {
 // 视图
 // ============================================================================
 
+/// 缓存面板展开 / 收起过渡：淡入并轻微下移；退出时保留布局槽位平滑收拢，
+/// 让下方日志列表跟着一起滑动，而不是瞬间跳上去。
+fn cache_panel_motion(s: &App) -> (Transition, Anim, Anim) {
+    let ms = s.applied.motion_ms.min(220);
+    if ms == 0 {
+        return (Transition::none(), Anim::INSTANT, Anim::INSTANT);
+    }
+    let secs = ms as f32 / 1000.0;
+    (
+        Transition::opacity()
+            .combined(Transition::offset(0.0, -6.0))
+            .hold_layout(),
+        Anim::new(Curve::tween(secs, Easing::EASE_OUT)),
+        Anim::new(Curve::tween(secs * 0.8, Easing::EASE_IN)),
+    )
+}
+
 fn btn(k: &Kit, label: &str, active: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     let c = &k.c;
     row()
@@ -484,6 +501,7 @@ pub fn debug_view(s: &App, _cx: &mut Cx<App>) -> El {
         })
         .collect();
     let vis_copy = visible_text(&visible);
+    let (panel_t, panel_in, panel_out) = cache_panel_motion(s);
 
     // ---- 顶栏：标题 + 统计 + 工具按钮（主线 .bar） ----
     let bar = row()
@@ -654,8 +672,11 @@ pub fn debug_view(s: &App, _cx: &mut Cx<App>) -> El {
     if s.dbg_authors_open {
         let list = authors_list();
         let panel = col()
+            .key("dbg-authors-panel")
             .w_full()
             .fill(theme::tok::panel())
+            .transition(panel_t)
+            .transition_motion(panel_in, panel_out)
             .border_sides([0.0, 0.0, 1.0, 0.0], theme::tok::border())
             .child(
                 row()
@@ -722,8 +743,11 @@ pub fn debug_view(s: &App, _cx: &mut Cx<App>) -> El {
     if s.dbg_caches_open {
         let rep = cache_report(s);
         let panel = col()
+            .key("dbg-caches-panel")
             .w_full()
             .fill(theme::tok::panel())
+            .transition(panel_t)
+            .transition_motion(panel_in, panel_out)
             .border_sides([0.0, 0.0, 1.0, 0.0], theme::tok::border())
             .child(
                 row()
