@@ -894,7 +894,7 @@ fn hit_filter(ui: &QcUi, g: &QcGraph, f: &QcRefFile) -> bool {
     (0..12u16).any(|b| ui.has(b) && match_filter(g, b, f))
 }
 
-fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
+fn detail_page(s: &App, g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
     let mut body = col().w_full().gap(10.0).px(26.0).pt(12.0).pb(16.0);
     // 统计行：覆盖原版绿色、冗余琥珀色，与主线 .qc-overrides-text / .qc-redundant-text 一致
     let mut stat_line = row().gap(4.0).center_y().flex_wrap();
@@ -1084,7 +1084,10 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
             r = r.on_press(move |s: &mut App, _tx: &mut Tx| s.qc_ui.toggle_dir(p.clone()));
         } else if let Some(f) = n.file {
             let p = f.path.clone();
-            r = r.on_press(move |s: &mut App, _tx: &mut Tx| s.qc_ui.selected = Some(p.clone()));
+            r = r.on_press(move |s: &mut App, tx: &mut Tx| {
+                s.qc_ui.selected = Some(p.clone());
+                tx.scroll_to_y("qc-ref-scroll", 0.0);
+            });
         }
         let selected = n
             .file
@@ -1276,20 +1279,11 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
             .child(tree_col),
     );
 
-    // 右侧：选中文件的引用关系
+    // 右侧：选中文件的引用关系。内容列按选中路径加 key + 淡入淡出，
+    // 外层滚动容器固定复用，切文件时滚回顶部，避免原地硬切与残留滚动位置。
     let by_path: HashMap<&str, &QcRefFile> = g.files.iter().map(|f| (f.path.as_str(), f)).collect();
     let by_key: HashMap<&str, &QcRefFile> = g.files.iter().map(|f| (f.key.as_str(), f)).collect();
-    let mut right = col()
-        .w(0.0)
-        .grow(0.58)
-        .min_w(0.0)
-        .gap(10.0)
-        .px(14.0)
-        .py(12.0)
-        .radius(8.0)
-        .fill(tok::fill())
-        .border(1.0, tok::border())
-        .scroll(ScrollSpec { stick_bottom: false });
+    let mut right = col().w_full().gap(10.0);
     let (by_model, by_member) = companion_sets(g);
     if let Some(f) = ui.selected.as_deref().and_then(|p| by_path.get(p).copied()) {
         let set_model = by_member.get(&f.key).map(String::as_str);
@@ -1464,7 +1458,10 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
                     if let Some(t) = target {
                         item = item
                             .cursor(rune::Cursor::Pointer)
-                            .on_press(move |s: &mut App, _tx: &mut Tx| s.qc_ui.selected = Some(t.clone()));
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                s.qc_ui.selected = Some(t.clone());
+                                tx.scroll_to_y("qc-ref-scroll", 0.0);
+                            });
                     }
                     item = item
                         .child(badge(if m == model { "主件" } else { "配套" }, "info"))
@@ -1508,7 +1505,10 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
                 if let Some(t) = jump {
                     item = item
                         .cursor(rune::Cursor::Pointer)
-                        .on_press(move |s: &mut App, _tx: &mut Tx| s.qc_ui.selected = Some(t.clone()));
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                            s.qc_ui.selected = Some(t.clone());
+                            tx.scroll_to_y("qc-ref-scroll", 0.0);
+                        });
                 }
                 item = item
                     .child(badge(ref_kind_text(&e.kind), ""))
@@ -1566,15 +1566,34 @@ fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
         );
     }
 
+    let (ref_t, ref_in, ref_out) = qc_fade_motion(s);
+    right = right
+        .key(ui.selected.clone().unwrap_or_default())
+        .transition(ref_t)
+        .transition_motion(ref_in, ref_out);
+    let right = col()
+        .key("qc-ref-scroll")
+        .w(0.0)
+        .grow(0.58)
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .radius(8.0)
+        .fill(tok::fill())
+        .border(1.0, tok::border())
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(right);
+
     body = body.child(row().w_full().grow(1.0).min_h(0.0).gap(12.0).child(left).child(right));
     let _ = k;
     body
 }
 
-/// 质检页签切换过渡：淡入 + 淡出，进出同一时长与缓动，跟随系统动效设置。
-/// `Transition::opacity()` 默认 `pop_layout = true`：退出的旧页立刻离开布局流、原地淡出，
-/// 新页同时淡入，避免在纵向列里两份内容叠着把弹窗高度撑跳一下。
-fn qc_tab_motion(s: &App) -> (Transition, Anim, Anim) {
+/// 质检页签切换与右侧预览切文件的淡入淡出过渡：
+/// 进出同一时长与缓动，跟随系统动效设置。
+/// `Transition::opacity()` 默认 `pop_layout = true`：退出的旧内容立刻离开布局流、原地淡出，
+/// 新内容同时淡入，避免在纵向列里两份内容叠着把弹窗高度撑跳一下。
+fn qc_fade_motion(s: &App) -> (Transition, Anim, Anim) {
     let ms = s.applied.motion_ms.min(180);
     if ms == 0 {
         return (Transition::none(), Anim::INSTANT, Anim::INSTANT);
@@ -1711,7 +1730,7 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
             Some(r) => {
                 if tab == 1 {
                     if let Some(g) = r.graph.as_ref() {
-                        content = detail_page(g, r.scope.as_ref(), &s.qc_ui, k);
+                        content = detail_page(s, g, r.scope.as_ref(), &s.qc_ui, k);
                     } else {
                         content = col().w_full().grow(1.0).center().child(
                             text("这份质检记录还没有引用图，点右下角「重新质检」生成。".to_owned())
@@ -1732,7 +1751,7 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
             }
         }
     }
-    let (tab_t, tab_in, tab_out) = qc_tab_motion(s);
+    let (tab_t, tab_in, tab_out) = qc_fade_motion(s);
     content = content
         .key(format!("qc-page-{tab}"))
         .grow(1.0)
