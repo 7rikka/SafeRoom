@@ -29,7 +29,7 @@ const MANIFEST = join(ROOT, "latest.json");
  * 回退到内置的中转线路（见 `src-tauri/src/update.rs` 的 `candidate_urls`），
  * 所以清单里写的永远是 GitHub 原始地址，不要写成某个中转。
  */
-const DEFAULT_RELEASE_BASE = "https://github.com/7rikka/s/releases/download";
+const DEFAULT_RELEASE_BASE = "https://github.com/7rikka/SafeRoom/releases/download";
 const PLATFORM_KEY = "windows-x86_64";
 /** 两条产品线：Tauri 主线（stable / beta）与 Rune 版（rune / rune-beta） */
 const CHANNELS = ["stable", "beta", "rune", "rune-beta"];

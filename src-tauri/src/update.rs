@@ -26,7 +26,7 @@
 //!       "notes": "改了什么",
 //!       "platforms": {
 //!         "windows-x86_64": {
-//!           "url": "https://github.com/7rikka/s/releases/download/v0.2.0/SafeRoom_0.2.0_x64-setup.exe",
+//!           "url": "https://github.com/7rikka/SafeRoom/releases/download/v0.2.0/SafeRoom_0.2.0_x64-setup.exe",
 //!           "sha256": "…64 位小写十六进制…",
 //!           "size": 12345678
 //!         }
@@ -50,7 +50,7 @@ use crate::error::{AppError, AppResult};
 
 /// 没在设置里填地址时用的默认位置：GitHub 仓库根目录的 `latest.json`（原始线路）。
 pub const DEFAULT_UPDATE_URL: &str =
-    "https://raw.githubusercontent.com/7rikka/s/master/latest.json";
+    "https://raw.githubusercontent.com/7rikka/SafeRoom/master/latest.json";
 /// 旧版本的默认地址（内置 Worker）。
 ///
 /// 老配置里存的如果还是这个值，`Settings::update_url` 会当成「没填」，改走新的

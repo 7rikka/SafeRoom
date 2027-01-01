@@ -3600,7 +3600,7 @@ export const mockApi = {
   /** 浏览器预览：假装探测了一遍线路（第一条通、中间两条红、其余通） */
   async updateProbeLines(): Promise<UpdateLineProbe[]> {
     await delay(400);
-    const primary = settings.updateUrl.trim() || "https://raw.githubusercontent.com/7rikka/s/master/latest.json";
+    const primary = settings.updateUrl.trim() || "https://raw.githubusercontent.com/7rikka/SafeRoom/master/latest.json";
     const mirror = (host: string) => ({
       id: host,
       label: `${host} 中转`,
@@ -3613,7 +3613,7 @@ export const mockApi = {
       { ...mirror("gh-proxy.org"), ok: false, status: null, ms: 8010, error: "连不上：超时（演示数据）" },
       { ...mirror("ghproxy.net"), ok: true, status: 200, ms: 1150, error: null },
       { ...mirror("ghproxy.com"), ok: true, status: 200, ms: 990, error: null },
-      { id: "jsdelivr", label: "jsDelivr 加速（仅清单文件）", kind: "jsdelivr", url: "https://cdn.jsdelivr.net/gh/7rikka/s@master/latest.json", ok: true, status: 200, ms: 340, error: null },
+      { id: "jsdelivr", label: "jsDelivr 加速（仅清单文件）", kind: "jsdelivr", url: "https://cdn.jsdelivr.net/gh/7rikka/SafeRoom@master/latest.json", ok: true, status: 200, ms: 340, error: null },
     ];
   },
 
