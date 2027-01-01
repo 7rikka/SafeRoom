@@ -42,6 +42,7 @@ mod one_verify;
 pub mod portable;
 mod reset;
 mod script_diff;
+mod self_update;
 mod servers;
 mod settings;
 mod sha1;
@@ -110,6 +111,14 @@ pub(crate) fn main_browser_args<R: tauri::Runtime>(app: &tauri::AppHandle<R>) ->
 /// 否则两个进程会抢同一个下载队列；对面明确回绝（链接格式不对）时同样退出，
 /// 不再开一个空窗口重复失败。
 pub fn launch() {
+    // 自更新替身模式：新版本的 exe 以 `--apply-update <原 exe>` 被旧进程拉起来。
+    // 它不建窗口、不碰单实例闸口：等旧进程退出后把自己写回原位置并从那里启动
+    // （见 self_update 模块）。替换失败就照常往下走，当作新版本从 updates 目录里启动。
+    if let Some(target) = self_update::apply_update_target() {
+        if self_update::apply_update_and_relaunch(&target) {
+            std::process::exit(0);
+        }
+    }
     trace(&format!(
         "launch 入口 env={:?} exe={:?}",
         std::env::var(single_instance::RELAUNCH_ENV),

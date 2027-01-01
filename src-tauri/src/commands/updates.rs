@@ -499,18 +499,27 @@ pub async fn update_install(app: AppHandle, state: State<'_, AppState>, path: St
     }
 
     logs::cmd("update", format!("启动安装程序：{}", canonical.display()));
-    // 单文件 exe 自更新时，新版本就是本程序、从 updates 目录重新起来，两件事要交代清楚：
-    // 1. 旧进程还要 1.2 秒才退出，新实例带着重启暗号去等单实例互斥量，
-    //    不能当「二次启动」转发一下就把自己关掉（见 single_instance::acquire）；
-    // 2. 旧进程设置过 WEBVIEW2_USER_DATA_FOLDER，环境变量会被子进程继承；
-    //    不去掉的话新实例会抢占旧实例正在关闭的 WebView2 profile，窗口还没建出来就崩，
-    //    只在配置目录留下 boot.pending。
-    std::process::Command::new(&canonical)
-        .env(crate::single_instance::RELAUNCH_ENV, "1")
-        .env_remove("WEBVIEW2_USER_DATA_FOLDER")
-        .spawn()
-        .map_err(|err| AppError::other(format!("启动安装程序失败：{err}")))?;
-    // 给安装程序一点时间起来，再退出自己
+    if ext == "exe" {
+        // 单文件 exe 更新包就是新版本的 SafeRoom 本身。以前直接从 updates 目录里跑，
+        // 原位置那份旧 exe 永远不换，下次从快捷方式/协议启动还是旧版、又提示更新。
+        // 现在把新 exe 当「替身」拉起来，由它等本进程退出后把新版本写回当前 exe 的
+        // 位置并从那里启动（见 self_update 模块）；替身自己处理继承的环境变量。
+        let current = std::env::current_exe().map_err(AppError::Io)?;
+        crate::self_update::spawn_replacer(&canonical, &current)?;
+    } else {
+        // msi：照旧直接运行安装程序，由安装程序接管。
+        // 1. 旧进程还要 1.2 秒才退出，新实例带着重启暗号去等单实例互斥量，
+        //    不能当「二次启动」转发一下就把自己关掉（见 single_instance::acquire）；
+        // 2. 旧进程设置过 WEBVIEW2_USER_DATA_FOLDER，环境变量会被子进程继承；
+        //    不去掉的话新实例会抢占旧实例正在关闭的 WebView2 profile，窗口还没建出来就崩，
+        //    只在配置目录留下 boot.pending。
+        std::process::Command::new(&canonical)
+            .env(crate::single_instance::RELAUNCH_ENV, "1")
+            .env_remove("WEBVIEW2_USER_DATA_FOLDER")
+            .spawn()
+            .map_err(|err| AppError::other(format!("启动安装程序失败：{err}")))?;
+    }
+    // 给新进程一点时间起来，再退出自己
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio_sleep().await;
