@@ -2,26 +2,26 @@
   "version": 1,
   "channels": {
     "stable": {
-      "version": "0.1.0",
-      "pubDate": "2026-02-01T00:00:00Z",
-      "notes": "稳定版：MOD 库文件夹分组、拖入 VPK 导入、清单推送进度、软链接子程序、在线更新。",
+      "version": "1.0.0",
+      "pubDate": "2027-01-01T14:19:02Z",
+      "notes": "SafeRoom 1.0.0 正式版。单文件 SafeRoom.exe 可直接运行；如需软链接模式，另下载 SafeRoomLink.exe 放在同目录。",
       "platforms": {
         "windows-x86_64": {
-          "url": "https://github.com/7rikka/s/releases/download/v0.1.0/SafeRoom_0.1.0_x64-setup.exe",
-          "sha256": "",
-          "size": 0
+          "url": "https://github.com/7rikka/SafeRoom/releases/download/v1.0.0/SafeRoom.exe",
+          "sha256": "11af7c34f01046fce842ef108d0c375f67a22b9d2fbad87296e66b8344e75dfe",
+          "size": 11266560
         }
       }
     },
     "beta": {
-      "version": "0.1.1-beta",
-      "pubDate": "2026-02-10T00:00:00Z",
-      "notes": "测试版（版本号带 -beta）：在稳定版基础上修了复制模式下重复推送会多存一份文件的问题。",
+      "version": "1.0.0",
+      "pubDate": "2027-01-01T14:19:02Z",
+      "notes": "测试版通道：目前没有单独的测试版构建，内容与 1.0.0 稳定版一致。",
       "platforms": {
         "windows-x86_64": {
-          "url": "https://github.com/7rikka/s/releases/download/v0.1.1-beta/SafeRoom_0.1.1_x64-setup.exe",
-          "sha256": "",
-          "size": 0
+          "url": "https://github.com/7rikka/SafeRoom/releases/download/v1.0.0/SafeRoom.exe",
+          "sha256": "11af7c34f01046fce842ef108d0c375f67a22b9d2fbad87296e66b8344e75dfe",
+          "size": 11266560
         }
       }
     },
@@ -31,7 +31,7 @@
       "notes": "Rune 版（rune-version 分支）：纯 Rust 原生 GPU 渲染，不依赖 WebView2，数据目录与配置格式和主线兼容。",
       "platforms": {
         "windows-x86_64": {
-          "url": "https://github.com/7rikka/s/releases/download/v0.1.0/SafeRoomRune_0.1.0_x64.exe",
+          "url": "https://github.com/7rikka/SafeRoom/releases/download/v0.1.0/SafeRoomRune_0.1.0_x64.exe",
           "sha256": "",
           "size": 0
         }
@@ -43,7 +43,7 @@
       "notes": "Rune 版测试版（版本号带 -beta）：先在这里验证新功能，稳定后再进 rune 频道。",
       "platforms": {
         "windows-x86_64": {
-          "url": "https://github.com/7rikka/s/releases/download/v0.1.1-beta/SafeRoomRune_0.1.1_x64.exe",
+          "url": "https://github.com/7rikka/SafeRoom/releases/download/v0.1.1-beta/SafeRoomRune_0.1.1_x64.exe",
           "sha256": "",
           "size": 0
         }
