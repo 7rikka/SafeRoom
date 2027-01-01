@@ -1312,7 +1312,7 @@ mod tests {
             vtf.len(),
             vtf_size_estimate(16, 16, 2, PixelFormat::Dxt5, true, VtfVersion::V72)
         );
-        let one = build_vtf(16, 16, &f1, PixelFormat::Dxt5, true, VtfVersion::V72).unwrap();
+        let one = build_vtf_frames(16, 16, &[&f1], PixelFormat::Dxt5, true, VtfVersion::V72).unwrap();
         assert_eq!(u16::from_le_bytes([one[24], one[25]]), 1);
         assert_eq!(
             vtf.len() - one.len(),

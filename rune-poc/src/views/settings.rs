@@ -1618,7 +1618,7 @@ fn font_body(s: &App, k: &Kit) -> Vec<El> {
         list,
         note(
             k,
-            "选系统已安装的字体，或导入外部字体文件（ttf / otf / woff / woff2，会复制进配置目录的 `fonts` 文件夹，原文件不动）。列表里每一项都按自己的字体预览，点一下立刻生效；等宽字体（代码、路径）不受影响。",
+            "选系统已安装的字体，或导入外部字体文件（ttf / otf / woff / woff2，会复制进配置目录的 `fonts` 文件夹，原文件不动）。系统字体列表默认不读取，省内存和启动开销，点列表里的「加载」按钮才会枚举。列表里每一项都按自己的字体预览，点一下立刻生效；等宽字体（代码、路径）不受影响。",
         ),
     ]
 }
@@ -1700,6 +1700,38 @@ fn font_row(s: &App, i: usize) -> El {
                 move |s: &mut App, _tx: &mut Tx| s.pick_system_font(&n),
             )
         }
+        crate::fonts::FontRow::Prompt { text: msg, action } => row()
+            .w_full()
+            .h(38.0)
+            .px(9.0)
+            .gap(10.0)
+            .center_y()
+            .child(
+                text(msg.clone())
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(c.text_faint)
+                    .truncate(),
+            )
+            .child(
+                row()
+                    .h(26.0)
+                    .px(10.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(999.0)
+                    .border(1.0, accent_line())
+                    .fill(accent_soft())
+                    .hover_border(accent())
+                    .cursor(rune::Cursor::Pointer)
+                    .label("加载系统字体列表")
+                    .on_press(|s: &mut App, _tx: &mut Tx| s.load_system_fonts())
+                    .child(icon(&DOWNLOAD, 12.0).color(accent_text()))
+                    .child(
+                        text(action.clone())
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(accent_text()),
+                    ),
+            ),
         crate::fonts::FontRow::Empty(msg) => row()
             .w_full()
             .h(38.0)
@@ -4107,6 +4139,68 @@ fn sec_servers(s: &App, k: &Kit) -> El {
     ))
 }
 
+/// 「更新线路」列表中的一行（对齐主线 `.ul-item` radio 行）。
+fn update_line_row(
+    k: &Kit,
+    active: bool,
+    name: &str,
+    desc: &str,
+    state: &str,
+    tone: Option<Tone>,
+    id: Option<String>,
+) -> El {
+    let key = format!(
+        "ul-{}",
+        id.as_deref().unwrap_or("hint")
+    );
+    let c = &k.c;
+    let mut radio = el()
+        .size(14.0, 14.0)
+        .radius(999.0)
+        .border(1.5, if active { accent() } else { c.border_strong });
+    if active {
+        radio = radio.child(
+            el()
+                .size(6.0, 6.0)
+                .radius(999.0)
+                .fill(accent()),
+        );
+    }
+    let mut row_el = row()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .px(12.0)
+        .py(8.0)
+        .radius(10.0)
+        .border(1.0, if active { accent_line() } else { c.border_base })
+        .fill(if active { accent_soft() } else { crate::theme::tok::panel2() })
+        .hover_border(c.border_strong)
+        .cursor(rune::Cursor::Pointer)
+        .center_y()
+        .child(radio)
+        .child(
+            col().w(0.0).grow(1.0).min_w(0.0).gap(2.0).child(
+                text(name.to_owned())
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(if active { accent_text() } else { c.text_base })
+                    .truncate(),
+            ).child(
+                text(desc.to_owned())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(c.text_faint)
+                    .truncate(),
+            ),
+        );
+    if let Some(tone) = tone {
+        row_el = row_el.child(pill(state, tone, k));
+    }
+    if let Some(id) = id {
+        row_el = row_el.on_press(move |s: &mut App, _tx: &mut Tx| s.pick_update_line(id.clone()));
+    }
+    row_el
+}
+
 fn sec_update(s: &App, k: &Kit) -> El {
     let channel = s_str(&s.settings.update_channel, "stable");
     let auto = s_bool(s.settings.auto_check_update, true);
@@ -4248,9 +4342,105 @@ fn sec_update(s: &App, k: &Kit) -> El {
             false,
             vec![
                 url_row,
-                note(k, "填 latest.json 的完整地址（支持 http / https）。留空就用内置默认地址（GitHub 原始线路，连不上时自动回退到内置中转线路）。"),
+                note(k, "填 latest.json 的完整地址（支持 http / https）。留空就用内置默认地址（GitHub 原始线路，连不上时按下面「更新线路」的顺序自动回退中转）。"),
             ],
         ))
+        .child(field(k, "更新线路", false, update_lines_body(s, k)))
+}
+
+/// 更新线路列表：自动选择 + 逐条实测可用性（对齐主线 `SettingsView.vue`）。
+fn update_lines_body(s: &App, k: &Kit) -> Vec<El> {
+    let picked = crate::diag::update_line(&s.settings).unwrap_or_default();
+    let head = row()
+        .key("ul-head")
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .mb(8.0)
+        .child(
+            text("更新线路".to_owned())
+                .font(TextStyle::new(11.0, 400.0).tracking(0.3))
+                .color(k.c.text_faint),
+        )
+        .child(
+            row().w(0.0).grow(1.0).min_w(0.0),
+        )
+        .child(dim_if(
+            button(
+                k,
+                if s.update_lines_busy {
+                    "测试中…"
+                } else {
+                    "重新测试"
+                },
+                Some(&REFRESH),
+                BtnKind::Normal,
+                true,
+                |s: &mut App, _tx: &mut Tx| s.start_update_lines_probe(),
+            ),
+            s.update_lines_busy,
+        ));
+    let mut body = vec![head];
+    let mut lines = vec![update_line_row(
+        k,
+        picked.is_empty(),
+        "自动选择",
+        "按列表顺序逐条尝试：GitHub 原始线路 → 各中转 → jsDelivr，哪条通用哪条，失败自动换下一条",
+        "默认",
+        Some(Tone::Neutral),
+        Some(String::new()),
+    )];
+    for l in &s.update_lines {
+        let active = picked == l.id;
+        let state = if l.ok {
+            format!("可用 · {} ms", l.ms)
+        } else {
+            "不可用".to_owned()
+        };
+        let desc = if l.ok {
+            l.url.clone()
+        } else {
+            l.error.clone().unwrap_or_else(|| l.url.clone())
+        };
+        lines.push(update_line_row(
+            k,
+            active,
+            &l.label,
+            &desc,
+            &state,
+            Some(if l.ok { Tone::Ok } else { Tone::Bad }),
+            Some(l.id.clone()),
+        ));
+    }
+    if s.update_lines.is_empty() {
+        lines.push(
+            row()
+                .w_full()
+                .px(2.0)
+                .py(8.0)
+                .child(
+                    text(if s.update_lines_busy {
+                        "正在逐条测试线路…"
+                    } else {
+                        "还没测过，点右上角「重新测试」看看各条线路通不通。"
+                    })
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(k.c.text_faint),
+                ),
+        );
+    }
+    body.push(col().key("ul-list").w_full().gap(6.0).children(lines));
+    if let Some(probe) = s.update_lines.iter().find(|l| l.id == picked && !l.ok) {
+        body.push(note_warn(
+            k,
+            &format!(
+                "手动指定的线路现在不可用（{}）：检查更新和下载都会失败，可以点「重新测试」或切回自动选择。",
+                probe.error.as_deref().unwrap_or("请求失败")
+            ),
+        ));
+    }
+    body.push(note(k, "每行的状态是刚刚逐个请求 latest.json 实测出来的（耗时以本机为准）。手动点选某条后，检查更新和下载安装包都只走这一条；选「自动选择」则按顺序逐条尝试、失败自动回退。jsDelivr 只能取清单文件，下载安装包时会自动改用其它线路。"));
+    body
 }
 
 fn sec_debug(s: &App, k: &Kit) -> El {

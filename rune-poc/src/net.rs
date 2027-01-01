@@ -75,6 +75,23 @@ fn build_agent(
     relax_status: bool,
     use_accel: bool,
 ) -> ureq::Agent {
+    agent_with_timeouts(
+        settings,
+        timeout_global,
+        Duration::from_secs(6),
+        relax_status,
+        use_accel,
+    )
+}
+
+/// 自定义连接/全局超时的 agent 构造（更新线路探测用更短的 4s/8s）。
+pub(crate) fn agent_with_timeouts(
+    settings: &SettingsFile,
+    timeout_global: Duration,
+    timeout_connect: Duration,
+    relax_status: bool,
+    use_accel: bool,
+) -> ureq::Agent {
     let mut b = ureq::Agent::config_builder()
         .timeout_global(Some(timeout_global))
         .user_agent("SafeRoom/0.0.1 (Rune prototype)");
@@ -82,7 +99,7 @@ fn build_agent(
         // 4xx / 5xx 交给调用方按状态码处理（读响应体里的错误说明），不直接当 Err 抛出
         b = b
             .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(6)));
+            .timeout_connect(Some(timeout_connect));
     }
     let disabled = settings.proxy_mode.as_deref() == Some("none");
     // Steam 浏览加速开启时，所有本程序的请求先过本机回环代理，由其按白名单转发；

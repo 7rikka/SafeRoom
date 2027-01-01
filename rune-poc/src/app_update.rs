@@ -101,8 +101,8 @@ fn hex(bytes: &[u8]) -> String {
 /// 下载安装包到配置目录 `updates/`，进度写进 `prog`，进度更新通过 `wake` 通知界面。
 ///
 /// `sha256` 为空一律拒绝：没有摘要就没法确认「下到的确实是发布者那份」。
-/// 下载地址按 `diag::candidate_urls` 生成候选：GitHub Release 原始地址先试，连不上
-/// 或者下回来的内容校验不过，就换下一条中转重下。
+/// 下载地址按 `diag::selected_candidate_urls` 生成候选：GitHub Release 原始地址先试，
+/// 连不上或者下回来的内容校验不过，就换下一条中转重下；用户手工指定了线路时只走那一条。
 pub fn download(
     url: &str,
     sha256: Option<&str>,
@@ -127,7 +127,7 @@ pub fn download(
     prune_old_installers(&dir, &path);
 
     let agent = crate::net::download_agent(settings);
-    let candidates = diag::candidate_urls(url);
+    let candidates = diag::selected_candidate_urls(url, settings);
     if candidates.len() == 1 {
         download_once(&agent, &candidates[0], &expected, &path, prog, cancel)?;
         return Ok(path);

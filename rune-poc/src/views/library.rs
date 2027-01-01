@@ -751,6 +751,9 @@ fn toolbar(s: &App, k: &Kit) -> El {
     let selected = s.picked.len();
     let enabled_count = s.mods.iter().filter(|m| !m.archived && m.enabled).count();
     let disabled_count = s.mods.iter().filter(|m| !m.archived && !m.enabled).count();
+    // 大图 / 小卡片都算卡片模式：卡片模式下不提供勾选，批量操作只作用于单卡或整库
+    let is_card_mode = s.view != 1;
+    let sel = if is_card_mode { 0 } else { selected };
     let view_btn = |idx: usize, ic: &'static Icon, label: &str| -> El {
         let active = s.view == idx;
         let mut b = row()
@@ -764,6 +767,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 s.set_view_mode = crate::mode_for_view(idx);
                 if idx != 1 {
                     s.order_editing = false;
+                    s.picked.clear();
                 }
             })
             .child(icon(ic, 15.0).color(if active {
@@ -888,13 +892,13 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 }
             },
         ))
-        .child(tool_button(k, "检查更新", &UPDATE, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+        .child(tool_button(k, "检查更新", &UPDATE, sel > 0, false, false, |s: &mut App, _tx: &mut Tx| {
             s.start_update_check();
         }))
-        .child(tool_button(k, "校验", &CHECK, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+        .child(tool_button(k, "校验", &CHECK, sel > 0, false, false, |s: &mut App, _tx: &mut Tx| {
             s.start_audit(crate::audit::JobKind::Verify);
         }))
-        .child(tool_button(k, "质检", &SHIELD, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+        .child(tool_button(k, "质检", &SHIELD, sel > 0, false, false, |s: &mut App, _tx: &mut Tx| {
             s.start_audit(crate::audit::JobKind::Qc);
         }))
         .child(tool_button(
@@ -911,18 +915,18 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .child(tool_button(k, "清单", &LISTS, false, false, false, |s: &mut App, _tx: &mut Tx| {
             s.open_lists_dialog();
         }))
-        .child(tool_button(k, "冲突检测", &CONFLICT, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+        .child(tool_button(k, "冲突检测", &CONFLICT, sel > 0, false, false, |s: &mut App, _tx: &mut Tx| {
             s.start_audit(crate::audit::JobKind::Conflict);
         }))
         .child(tool_button(
             k,
             "删除选中",
             &TRASH,
-            selected > 0,
-            selected == 0,
+            sel > 0,
+            is_card_mode || sel == 0,
             true,
             |s: &mut App, _tx: &mut Tx| {
-                if s.picked.is_empty() {
+                if s.view != 1 || s.picked.is_empty() {
                     return;
                 }
                 let idxs = s.picked_indices();
@@ -932,13 +936,13 @@ fn toolbar(s: &App, k: &Kit) -> El {
         ))
         .child(tool_button(
             k,
-            if selected > 0 { "启用选中" } else { "全部启用" },
+            if sel > 0 { "启用选中" } else { "全部启用" },
             &CHECK,
-            selected > 0,
-            selected == 0 && disabled_count == 0,
+            sel > 0,
+            sel == 0 && disabled_count == 0,
             false,
             |s: &mut App, _tx: &mut Tx| {
-                if s.picked.is_empty() {
+                if s.view != 1 || s.picked.is_empty() {
                     s.set_all_enabled(true);
                 } else {
                     s.set_picked_enabled(true);
@@ -947,13 +951,13 @@ fn toolbar(s: &App, k: &Kit) -> El {
         ))
         .child(tool_button(
             k,
-            if selected > 0 { "禁用选中" } else { "全部禁用" },
+            if sel > 0 { "禁用选中" } else { "全部禁用" },
             &X,
-            selected > 0,
-            selected == 0 && enabled_count == 0,
+            sel > 0,
+            sel == 0 && enabled_count == 0,
             false,
             |s: &mut App, _tx: &mut Tx| {
-                if s.picked.is_empty() {
+                if s.view != 1 || s.picked.is_empty() {
                     s.set_all_enabled(false);
                 } else {
                     s.set_picked_enabled(false);
@@ -1015,7 +1019,8 @@ fn card(s: &App, idx: usize, compact: bool) -> El {
     let c = &k.c;
     let m = &s.mods[idx];
     let selected = s.selected == Some(idx);
-    let picked = s.is_picked(idx);
+    // 卡片模式禁止勾选：只有列表模式才认 picked
+    let picked = s.view == 1 && s.is_picked(idx);
     let img = s
         .store
         .lock()
@@ -1111,7 +1116,7 @@ fn card(s: &App, idx: usize, compact: bool) -> El {
         })
         .on_press(move |s: &mut App, tx: &mut Tx| {
             let md = tx.mods();
-            if md.ctrl || md.cmd || md.shift {
+            if s.view == 1 && (md.ctrl || md.cmd || md.shift) {
                 s.pick_toggle(idx);
             } else {
                 s.selected = Some(idx);
@@ -1801,7 +1806,9 @@ fn content(s: &App, k: &Kit) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .pb(8.0);
+        // 卡片网格顶部 8px 给首行投影、底部 25px 给末行投影（对齐主线 .list-body.scrolls）
+        .pt(if s.view != 1 { 8.0 } else { 0.0 })
+        .pb(if s.view != 1 { 25.0 } else { 8.0 });
     if s.shown.is_empty() {
         return scroll.child(
             col()

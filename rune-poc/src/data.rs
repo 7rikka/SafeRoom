@@ -772,6 +772,8 @@ pub struct SettingsFile {
     pub experimental_features: Option<bool>,
     pub auto_check_update: Option<bool>,
     pub update_url: Option<String>,
+    /// 手工指定的更新线路 id（空 = 自动）；对齐主线 `Settings.update_line`
+    pub update_line: Option<String>,
     /// 上次手动/自动检查更新的时间（毫秒时间戳）
     pub update_last_check: Option<u64>,
     /// 打开 / 关闭后台日志窗口的快捷键（默认 Ctrl+F12）

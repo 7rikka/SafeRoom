@@ -232,9 +232,12 @@ pub fn family_stack(name: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FontRow {
     Default,
-    Group { key: &'static str, label: &'static str },
+    Group { key: &'static str, label: String },
     Custom(CustomFont),
     System(String),
+    /// 系统字体未加载时的占位行：说明 + 「加载 / 重试」按钮
+    Prompt { text: String, action: String },
+    /// 正在枚举系统字体 / 没有匹配项时的提示行
     Empty(String),
 }
 
@@ -246,14 +249,23 @@ impl FontRow {
             FontRow::Group { key, .. } => key,
             FontRow::Custom(f) => f.file.as_str(),
             FontRow::System(name) => name.as_str(),
+            FontRow::Prompt { .. } => "p:system",
             FontRow::Empty(s) => s.as_str(),
         }
     }
 }
 
 /// 把「默认 + 已导入 + 系统字体」摊平成带搜索过滤的行序列。
-/// 搜索词大小写不敏感，同时匹配已导入字体的展示名 / 文件名和系统字体族名。
-pub fn rows(query: &str, custom: &[CustomFont], system: &[String]) -> Vec<FontRow> {
+/// 系统字体默认不枚举（`system_loaded == false`），只放一个「加载」占位行，
+/// 对齐主线 `FontPicker.vue` 的按需加载；搜索词大小写不敏感。
+pub fn rows(
+    query: &str,
+    custom: &[CustomFont],
+    system: &[String],
+    system_loaded: bool,
+    loading: bool,
+    load_error: Option<&str>,
+) -> Vec<FontRow> {
     let raw = query.trim();
     let q = raw.to_lowercase();
     let mut out = Vec::with_capacity(system.len() + custom.len() + 4);
@@ -267,31 +279,48 @@ pub fn rows(query: &str, custom: &[CustomFont], system: &[String]) -> Vec<FontRo
     if !shown_custom.is_empty() {
         out.push(FontRow::Group {
             key: "1:custom",
-            label: "已导入",
+            label: "已导入".to_owned(),
         });
         for f in shown_custom {
             out.push(FontRow::Custom(f.clone()));
         }
     }
 
+    let shown_system: Vec<&String> = if system_loaded {
+        system.iter().filter(|n| hit(n)).collect()
+    } else {
+        Vec::new()
+    };
     out.push(FontRow::Group {
         key: "2:system",
-        label: "系统已安装",
+        label: if system_loaded {
+            format!("系统已安装（{}）", shown_system.len())
+        } else {
+            "系统已安装".to_owned()
+        },
     });
-    let mut found = 0usize;
-    for name in system {
-        if !hit(name) {
-            continue;
-        }
-        out.push(FontRow::System(name.clone()));
-        found += 1;
-    }
-    if found == 0 {
+    if !system_loaded && !loading {
+        out.push(FontRow::Prompt {
+            text: if let Some(err) = load_error {
+                format!("读取系统字体失败：{err}")
+            } else if raw.is_empty() {
+                "系统字体列表尚未加载".to_owned()
+            } else {
+                "搜索系统字体前需要先加载列表".to_owned()
+            },
+            action: if load_error.is_some() { "重试" } else { "加载" }.to_owned(),
+        });
+    } else if loading {
+        out.push(FontRow::Empty("正在读取系统字体…".to_owned()));
+    } else if shown_system.is_empty() {
         out.push(FontRow::Empty(if raw.is_empty() {
             "没有读取到系统字体".to_owned()
         } else {
             format!("没有找到匹配「{raw}」的字体")
         }));
+    }
+    for name in shown_system {
+        out.push(FontRow::System(name.clone()));
     }
     out
 }

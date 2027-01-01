@@ -51,6 +51,12 @@ pub mod win_perf {
             counters: *mut ProcessMemoryCounters,
             cb: u32,
         ) -> i32;
+        fn K32EmptyWorkingSet(h: *mut c_void) -> i32;
+    }
+
+    /// 回收本进程工作集：把闲置物理页交还系统，降低常驻内存显示（对齐主线 `memory::trim_after_startup`）。
+    pub fn trim_working_set() -> bool {
+        unsafe { K32EmptyWorkingSet(GetCurrentProcess()) != 0 }
     }
 
     fn ft_u64(f: &FileTime) -> u64 {

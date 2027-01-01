@@ -645,6 +645,11 @@ struct App {
     font_rows: Vec<fonts::FontRow>,
     /// 字体行还没加载（首次进设置页时再枚举系统字体，不拖慢启动）
     font_rows_stale: bool,
+    /// 系统字体是否已点「加载」并完成枚举（对齐主线 FontPicker.vue 按需加载）
+    font_system_loaded: bool,
+    font_system_loading: bool,
+    font_load_error: Option<String>,
+    font_system_slot: Arc<Mutex<Option<Result<(), String>>>>,
     /// 有新的已导入字体还没注册进 Rune（列表里按各自字体预览用）
     font_preview_pending: bool,
     /// 字体搜索框
@@ -703,6 +708,10 @@ struct App {
     app_update_silent: bool,
     app_update_result: Option<Result<diag::UpdateCheck, String>>,
     app_update_slot: Arc<Mutex<Option<Result<diag::UpdateCheck, String>>>>,
+    /// 设置页「更新线路」逐条探测结果（对齐主线 `updateLines`）
+    update_lines: Vec<diag::LineProbe>,
+    update_lines_busy: bool,
+    update_lines_slot: Arc<Mutex<Option<Vec<diag::LineProbe>>>>,
     cdn_busy: bool,
     cdn_cache: cdn::CdnCache,
     cdn_error: Option<String>,
@@ -1009,6 +1018,7 @@ impl App {
             self.view = view_for_mode(app.view_mode);
             if self.view != 1 {
                 self.order_editing = false;
+                self.picked.clear();
             }
         }
         true
@@ -4286,6 +4296,58 @@ impl App {
         });
     }
 
+    /// 并行探测每条更新线路能不能拿到 latest.json（进入设置页 / 改了更新地址 / 点重新测试）。
+    fn start_update_lines_probe(&mut self) {
+        if self.update_lines_busy {
+            return;
+        }
+        self.update_lines_busy = true;
+        let slot = self.update_lines_slot.clone();
+        let settings = self.settings.clone();
+        std::thread::spawn(move || {
+            let r = diag::probe(&settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 手工指定某条更新线路；传空串 = 自动选择。
+    fn pick_update_line(&mut self, id: String) {
+        let clean: String = id
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .take(64)
+            .collect();
+        self.settings.update_line = if clean.is_empty() {
+            None
+        } else {
+            Some(clean.clone())
+        };
+        self.persist(
+            "updateLine",
+            if clean.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!(clean)
+            },
+        );
+        if clean.is_empty() {
+            self.toast_info("已切回自动选择线路");
+        } else {
+            let label = self
+                .update_lines
+                .iter()
+                .find(|l| l.id == clean)
+                .map(|l| l.label.clone())
+                .unwrap_or(clean);
+            self.toast_info(format!("已指定更新线路：{label}"));
+        }
+        self.start_app_update_check_opts(true);
+    }
+
     /// 「重新测速」：DoH 取候选 + TCP 握手测速。
     fn start_cdn_measure(&mut self) {
         if self.cdn_busy {
@@ -5161,12 +5223,40 @@ impl App {
 
     /// 重建设置页字体列表的行（搜索词变了、导入 / 移除了字体时调用；每帧不重复扫盘）
     fn refresh_font_rows(&mut self) {
+        let system: &[String] = if self.font_system_loaded {
+            fonts::system_families()
+        } else {
+            &[]
+        };
         self.font_rows = fonts::rows(
             &self.set_font_search.text,
             &fonts::list_custom(),
-            fonts::system_families(),
+            system,
+            self.font_system_loaded,
+            self.font_system_loading,
+            self.font_load_error.as_deref(),
         );
         self.font_rows_stale = false;
+    }
+
+    /// 点「加载」才枚举系统字体（DirectWrite 一次要走完整字体集合，默认不付这个开销）。
+    /// 后台线程执行，成功后再刷新列表；失败时保留错误文案，按钮变「重试」。
+    fn load_system_fonts(&mut self) {
+        if self.font_system_loading || self.font_system_loaded {
+            return;
+        }
+        self.font_system_loading = true;
+        self.font_load_error = None;
+        self.refresh_font_rows();
+        let slot = self.font_system_slot.clone();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(|| fonts::system_families().len())
+                .map(|_| ())
+                .map_err(|_| "系统字体枚举异常".to_owned());
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
     }
 
     /// 把已导入的字体都注册进 Rune，让字体列表里每一项能按自己的字体预览。
@@ -5238,6 +5328,8 @@ impl App {
         } else {
             "更新地址已保存"
         });
+        // 地址变了，能用的线路也跟着变（自定义地址只有一条），重新测一遍
+        self.start_update_lines_probe();
     }
 
     /// 手动指定游戏目录：校验是否包含 left4dead2，写回并登记游戏库。
@@ -6089,8 +6181,11 @@ impl App {
             .unwrap_or(false)
     }
 
-    /// 卡片 / 列表行 Ctrl / Shift 点击：切换这一条的多选状态
+    /// 卡片 / 列表行 Ctrl / Shift 点击：切换这一条的多选状态（卡片模式不支持勾选）
     fn pick_toggle(&mut self, idx: usize) {
+        if self.view != 1 {
+            return;
+        }
         let Some(m) = self.mods.get(idx) else { return };
         let key = m.key.clone();
         if let Some(pos) = self.picked.iter().position(|k| *k == key) {
@@ -6437,16 +6532,13 @@ impl App {
         }
     }
 
-    /// 卡片 / 列表行右键菜单（对应原版 `openRowMenu`）
+    /// 卡片 / 列表行右键菜单（对应原版 `openRowMenu`）：
+    /// 卡片模式只对当前这一条弹菜单，不写入勾选状态（左上角不出现对勾）。
     fn open_row_menu(&mut self, idx: usize, x: f32, y: f32) {
         if idx >= self.mods.len() {
             return;
         }
-        if !self.is_picked(idx) {
-            let key = self.mods[idx].key.clone();
-            self.picked = vec![key];
-        }
-        let targets = if self.is_picked(idx) {
+        let targets = if self.view == 1 && self.is_picked(idx) {
             self.picked_indices()
         } else {
             vec![idx]
@@ -7734,6 +7826,10 @@ fn init() -> App {
         font_faces: HashMap::new(),
         font_rows: Vec::new(),
         font_rows_stale: true,
+        font_system_loaded: false,
+        font_system_loading: false,
+        font_load_error: None,
+        font_system_slot: Arc::new(Mutex::new(None)),
         font_preview_pending: true,
         set_font_search: rune::TextEdit::new(""),
         set_motion,
@@ -7782,6 +7878,9 @@ fn init() -> App {
         app_update_silent: false,
         app_update_result: None,
         app_update_slot: Arc::new(Mutex::new(None)),
+        update_lines: Vec::new(),
+        update_lines_busy: false,
+        update_lines_slot: Arc::new(Mutex::new(None)),
         cdn_busy: false,
         cdn_cache: cdn::load_cache(),
         cdn_error: None,
@@ -8258,6 +8357,7 @@ fn setup(s: &mut App, waker: Waker) {
 /// 但只有读数真正更新时才返回 `true`，避免每帧重建整棵视图树造成掉帧。
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::ZERO);
+    let mut dirty = false;
     // 音效试听：刷新进度 / 播完自动归位
     if !s.audition.key.is_empty() {
         s.audition.tick();
@@ -8271,9 +8371,30 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         s.font_preview_pending = false;
         s.register_font_previews(tx);
     }
+    // 系统字体按需加载的结果回来后刷新列表（对齐主线 FontPicker.vue）
+    if s.font_system_loading {
+        if let Some(res) = s.font_system_slot.lock().ok().and_then(|mut g| g.take()) {
+            s.font_system_loading = false;
+            match res {
+                Ok(()) => {
+                    s.font_system_loaded = true;
+                    s.font_load_error = None;
+                }
+                Err(e) => s.font_load_error = Some(e),
+            }
+            s.refresh_font_rows();
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
     // 系统字体枚举和已导入字体扫描都留到第一次真正看设置页时再做，别拖慢启动
     if s.font_rows_stale && s.nav == 5 {
         s.refresh_font_rows();
+    }
+    // 进入设置页时逐条探测一次更新线路（对齐主线 SettingsView.onMounted）
+    if s.nav == 5 && s.update_lines.is_empty() && !s.update_lines_busy {
+        s.start_update_lines_probe();
     }
     if !s.win_restored {
         s.win_restored = true;
@@ -8286,6 +8407,14 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             s.debug_mode_applied = true;
             s.open_debug_window(tx);
         }
+        // 启动后空闲时回收一次工作集（对齐主线 `memory::trim_after_startup`）
+        #[cfg(windows)]
+        std::thread::spawn(|| {
+            for delay in [8u64, 35] {
+                std::thread::sleep(Duration::from_secs(delay));
+                let _ = perf::win_perf::trim_working_set();
+            }
+        });
     }
     // 首帧（含 GPU / 字体 / 库扫描初始化）彻底稳定后再建自绘托盘菜单小窗
     if !s.tray_menu_creating && s.boot_at.elapsed() >= Duration::from_secs(2) {
@@ -8323,7 +8452,6 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     }
 
     let now = Instant::now();
-    let mut dirty = false;
     if now >= s.accel_stat_at {
         s.accel_stat_at = now + Duration::from_millis(500);
         // Rune 的加速代理只是白名单转发，没有主线那套优选 IP 出口；
@@ -8542,6 +8670,23 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                 }
             }
             s.app_update_result = Some(res);
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+    if s.update_lines_busy {
+        if let Some(lines) = s.update_lines_slot.lock().ok().and_then(|mut g| g.take()) {
+            s.update_lines_busy = false;
+            // 当前地址下已经没有手动指定的那条线路了（例如换成了自定义静态站）：
+            // 自动退回「自动选择」，否则界面上没有任何一行是选中的
+            if let Some(line) = diag::update_line(&s.settings) {
+                if !lines.is_empty() && !lines.iter().any(|l| l.id == line) {
+                    s.settings.update_line = None;
+                    s.persist("updateLine", serde_json::Value::Null);
+                }
+            }
+            s.update_lines = lines;
             dirty = true;
         } else {
             tx.wake_after(Duration::from_millis(80));
