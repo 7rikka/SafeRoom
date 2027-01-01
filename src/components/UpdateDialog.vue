@@ -31,8 +31,8 @@ function onKey(e: KeyboardEvent) {
 <template>
   <Teleport to="body">
     <Transition name="ovl">
-    <div v-if="dialogOpen && available" class="upd-overlay" @click.self="dismiss" @keydown="onKey">
-      <div class="upd-box" role="dialog" aria-modal="true" aria-label="发现新版本" tabindex="-1">
+    <div v-if="dialogOpen && available" class="upd-overlay overlay" @click.self="dismiss" @keydown="onKey">
+      <div class="upd-box dialog" role="dialog" aria-modal="true" aria-label="发现新版本" tabindex="-1">
         <header class="upd-head">
           <div class="upd-badge">
             <Icon name="download" :size="18" />
