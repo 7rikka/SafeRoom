@@ -1052,6 +1052,73 @@ fn res_images(data: &[u8]) -> Vec<String> {
     out
 }
 
+/// 从武器脚本里抠出 `TextureData` 块的 `"file"` 贴图名（HUD 图标图集）。
+///
+/// 结构：`"TextureData" { "weapon" { "file" "vgui/hud/icon" "x" "0" … } }`，
+/// 值相对 `materials/` 写，引擎去 `materials/vgui/...` 找配套的 vmt/vtf。
+/// 规则 33 只解析了近战脚本（`sprite_*` 键），普通武器脚本（`scripts/weapon_*.txt`）
+/// 漏了 → 武器 HUD 图标的 vmt/vtf 被算成「没人引用」。
+///
+/// 与 [`vmt_textures`] 对 .vmt 里 `"file"` 的既有口径一致：**不按大括号定位块**
+/// （vmt_tokens 本来就不产出大括号 token），txt 里叫 `"file"` 的键一律当图集贴图；
+/// 猜错的候选由 push_best 的「存在才建边」兕底，不会污染缺失清单。
+fn texturedata_files(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data);
+    let toks = vmt_tokens(&text);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < toks.len() {
+        let (key, _) = toks[i];
+        if key.eq_ignore_ascii_case("file") {
+            let (val, _) = toks[i + 1];
+            let val = crate::qc::normalize(val.trim());
+            // 材质名里一定有字母；纯数字 / 纯符号是解错方向的信号
+            if !val.is_empty()
+                && !val.starts_with('$')
+                && !val.starts_with('-')
+                && val.chars().any(|c| c.is_ascii_alphabetic())
+            {
+                out.push(val);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 从 RES 布局里抠出 `"resourcefile"` / `"#base"` 引用的其它 res 文件。
+///
+/// 自定义主菜单（`resource/ui/l4d360ui/mainmenu.res`）就是靠 `resourcefile`
+/// 把每个按钮的弹窗 res 串起来的，`#base` 是 res 的继承指令；漏了这一类，
+/// 整批自定义菜单 res 都会被算成「没人引用」。
+fn res_resource_refs(data: &[u8]) -> Vec<String> {
+    const KEYS: &[&str] = &["\"resourcefile\"", "\"#base\""];
+    let text = String::from_utf8_lossy(data).replace('\\', "/");
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for key in KEYS {
+        let mut from = 0usize;
+        while let Some(pos) = lower[from..].find(key) {
+            let after = from + pos + key.len();
+            // 键的右引号之后找值的左引号，再截到右引号
+            let Some(q1) = text[after..].find('"') else { break };
+            let start = after + q1 + 1;
+            let Some(q2) = text[start..].find('"') else { break };
+            from = start + q2 + 1;
+            let val = crate::qc::normalize(text[start..start + q2].trim());
+            if !val.is_empty()
+                && !val.starts_with('$')
+                && val.chars().any(|c| c.is_ascii_alphabetic())
+            {
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
 /// 从 BSP 的 texdata 字符串表取出材质名。
 ///
 /// L4D2 用 VBSP：头部 `int ident; int version; lump_t lumps[64];`，每个 lump 16 字节，
@@ -2192,6 +2259,12 @@ pub fn build_packs(packs: &[(String, &VpkArchive)]) -> Built {
                     for raw in crate::vanilla::melee_sprites(&data) {
                         push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
                     }
+                    // 普通武器脚本的 HUD 图标图集：`"TextureData" { "weapon" { "file" "vgui/hud/icon" … } }`。
+                    // 规则 33 只解析了近战脚本的 sprite 键，普通武器脚本漏了 →
+                    // 图标 vmt/vtf 被算成「没人引用」（如 Volk/EMC 这类武器 HUD 包）。
+                    for name in texturedata_files(&data) {
+                        push_best(&mut edges, &key, &image_candidates(&name), RefKind::ScriptPath, &path_map);
+                    }
                     for name in script_images(&data) {
                         push_best(&mut edges, &key, &image_candidates(&name), RefKind::ScriptPath, &path_map);
                     }
@@ -2236,6 +2309,11 @@ pub fn build_packs(packs: &[(String, &VpkArchive)]) -> Built {
                             name.clone(),
                         ];
                         push_best(&mut edges, &key, &candidates[..], RefKind::ResImage, &path_map);
+                    }
+                    // 主菜单靠 `"resourcefile"` 把每个按钮的弹窗 res 串起来（`#base` 继承同理）。
+                    // res→res 引用漏了，自定义菜单的整批 res 都会被算成「没人引用」。
+                    for raw in res_resource_refs(&data) {
+                        push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
                     }
                 }
                 "phy" => {
@@ -2938,6 +3016,20 @@ mod tests {
     }
 
     #[test]
+    fn res_resource_refs_extracts_resourcefile() {
+        let s = b"\"mainmenu\"\n{\n\"btn\"\n{\n\"resourcefile\" \"resource/ui/x.res\"\n}\n}\n";
+        let out = res_resource_refs(s);
+        assert_eq!(out, vec!["resource/ui/x.res".to_string()], "{out:?}");
+    }
+
+    #[test]
+    fn texturedata_files_extracts_file_values() {
+        let s = b"\"WeaponData\"\n{\n\"TextureData\"\n{\n\"weapon\"\n{\n\"file\" \"vgui/hud/icon\"\n\"x\" \"0\"\n}\n}\n}\n";
+        let out = texturedata_files(s);
+        assert_eq!(out, vec!["vgui/hud/icon".to_string()], "{out:?}");
+    }
+
+    #[test]
     fn mdl_companions_cover_all_vtx_flavours() {
         // 一套枪模会带三种顶点格式：dx90（游戏实际加载）、dx80（DX8 兼容）、
         // sw（软件顶点处理）。只认 dx90 时另两种在界面上没有「配套」标。
@@ -3390,6 +3482,71 @@ mod tests {
         let vtf_file = graph.files.iter().find(|f| f.key == "materials/vgui/logos/foot_01.vtf").unwrap();
         assert_eq!(vtf_file.referenced, 1);
         assert!(!vtf_file.redundant);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weapon_texturedata_marks_hud_icons_live() {
+        // 普通武器脚本的 HUD 图标：`TextureData` 块的 `"file" "vgui/..."` 是真引用，
+        // 规则 33 只覆盖了近战脚本，普通武器脚本漏了 → 图标 vmt/vtf 被误判冗余。
+        use crate::l4d2::vpk::fixtures::build_vpk;
+
+        let script = b"\nWeaponData\n{\n\t\"TextureData\"\n\t{\n\t\t\"weapon\"\n\t\t{\n\t\t\t\"file\"\t\t\"vgui/volk_iw_icon\"\n\t\t\t\"x\"\t\t\"0\"\n\t\t\t\"y\"\t\t\"0\"\n\t\t\t\"width\"\t\t\"192\"\n\t\t\t\"height\"\t\"96\"\n\t\t}\n\t}\n}\n";
+        let data = build_vpk(&[
+            ("txt", "scripts", "weapon_rifle_ak47", script.as_slice()),
+            ("vmt", "materials/vgui", "volk_iw_icon", b"\"UnlitGeneric\"\n{\n\t\"$basetexture\"\t\"vgui/volk_iw_icon\"\n}\n".as_slice()),
+            ("vtf", "materials/vgui", "volk_iw_icon", b"VTF\0".as_slice()),
+        ]);
+        let dir = std::env::temp_dir().join("saferoom_refgraph_weapon_tex_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hud.vpk");
+        std::fs::write(&path, data).unwrap();
+        let vpk = VpkArchive::open(&path).unwrap();
+        let graph = build(&vpk);
+        assert!(
+            graph.redundant.is_empty(),
+            "武器脚本 TextureData 点名的图标不该算冗余：{:?}",
+            graph.redundant
+        );
+        let vtf = graph.files.iter().find(|f| f.key == "materials/vgui/volk_iw_icon.vtf").unwrap();
+        assert_eq!(vtf.referenced, 1);
+        assert!(!vtf.redundant);
+        let vmt = graph.files.iter().find(|f| f.key == "materials/vgui/volk_iw_icon.vmt").unwrap();
+        assert!(!vmt.redundant);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn res_resourcefile_marks_referenced_res_live() {
+        // 自定义主菜单靠 `"resourcefile"` 引用按钮弹窗 res：res→res 引用漏了，
+        // 整批菜单 res 都会被算成「没人引用」。
+        use crate::l4d2::vpk::fixtures::build_vpk;
+
+        let mainmenu = b"\n\"mainmenu\"\n{\n\t\"btn_mutation\"\n\t{\n\t\t\"ControlName\"\t\"L4DOverflowButton\"\n\t\t\"resourcefile\"\t\"resource/ui/l4d360ui/zslflyout.res\"\n\t}\n\t\"btn_mutation2\"\n\t{\n\t\t\"ControlName\"\t\"L4DOverflowButton\"\n\t\t\"resourcefile\"\t\"resource/ui/l4d360ui/zslweeklyflyout.res\"\n\t}\n}\n";
+        let flyout = b"\n\"zslflyout\"\n{\n\t\"title\"\t\"ZSL\"\n\t\"image\"\t\"common/l4d_spinner\"\n}\n";
+        let hook = b"// menu framework entry: auto-executed by engine, refs the main menu res\nlocal includes = [\n\t\"resource/ui/l4d360ui/mainmenu.res\"\n];\n";
+        let data = build_vpk(&[
+            ("nut", "scripts/vscripts", "director_base_addon", hook.as_slice()),
+            ("res", "resource/ui/l4d360ui", "mainmenu", mainmenu.as_slice()),
+            ("res", "resource/ui/l4d360ui", "zslflyout", flyout.as_slice()),
+            ("res", "resource/ui/l4d360ui", "zslweeklyflyout", flyout.as_slice()),
+        ]);
+        let dir = std::env::temp_dir().join("saferoom_refgraph_resfile_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("menu.vpk");
+        std::fs::write(&path, data).unwrap();
+        let vpk = VpkArchive::open(&path).unwrap();
+        let graph = build(&vpk);
+        assert!(
+            graph.redundant.is_empty(),
+            "resourcefile 引用的 res 不该算冗余：{:?}",
+            graph.redundant
+        );
+        let fly = graph.files.iter().find(|f| f.key == "resource/ui/l4d360ui/zslflyout.res").unwrap();
+        assert_eq!(fly.referenced, 1);
+        assert!(!fly.redundant);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
