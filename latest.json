@@ -8,8 +8,8 @@
       "platforms": {
         "windows-x86_64": {
           "url": "https://github.com/7rikka/SafeRoom/releases/download/v1.0.0/SafeRoom.exe",
-          "sha256": "11af7c34f01046fce842ef108d0c375f67a22b9d2fbad87296e66b8344e75dfe",
-          "size": 11266560
+          "sha256": "cb600cf5e1021cd2acaee2aed610d5ae4db7c27150c56642153b8a9011a1f06b",
+          "size": 11277824
         }
       }
     },
@@ -20,8 +20,8 @@
       "platforms": {
         "windows-x86_64": {
           "url": "https://github.com/7rikka/SafeRoom/releases/download/v1.0.0/SafeRoom.exe",
-          "sha256": "11af7c34f01046fce842ef108d0c375f67a22b9d2fbad87296e66b8344e75dfe",
-          "size": 11266560
+          "sha256": "cb600cf5e1021cd2acaee2aed610d5ae4db7c27150c56642153b8a9011a1f06b",
+          "size": 11277824
         }
       }
     },
