@@ -77,6 +77,12 @@ struct Item {
 }
 
 fn main() {
+    // `--version`：只报版本号就退出。放最前面，不去读 stdin、不会把空请求当错；
+    // 版本号跟主程序同源（同一个包的 CARGO_PKG_VERSION），用来核对两个 exe 是不是同一版。
+    if version_requested() {
+        print_version();
+        return;
+    }
     // 被自己用管理员身份拉起时只认 --job：这一支不打 stdout（那边没有读者）
     if let Some(path) = job_argument() {
         std::process::exit(run_job(&path));
@@ -350,6 +356,48 @@ fn run_job(path: &Path) -> i32 {
         3
     } else {
         0
+    }
+}
+
+/// 命令行里带了 `--version`（或 `-V`）。
+fn version_requested() -> bool {
+    use std::ffi::OsStr;
+    std::env::args_os()
+        .skip(1)
+        .any(|a| a.as_os_str() == OsStr::new("--version") || a.as_os_str() == OsStr::new("-V"))
+}
+
+/// 报版本号。`windows_subsystem = "windows"` 的进程从 cmd / PowerShell 直接敲时
+/// 还没挂上父控制台，标准输出是空的，先挂控制台再写；被管道接走时（主程序、脚本）
+/// 标准输出本来就有效，原样写即可。
+fn print_version() {
+    use std::io::Write;
+    let line = format!("SafeRoomLink {}", env!("CARGO_PKG_VERSION"));
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+        use windows::Win32::System::Console::{
+            AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+        };
+        // 标准输出没被重定向（句柄无效 / 不是文件或管道）才需要挂控制台
+        let usable = unsafe {
+            GetStdHandle(STD_OUTPUT_HANDLE)
+                .map(|handle| !handle.is_invalid() && GetFileType(handle) != FILE_TYPE_UNKNOWN)
+                .unwrap_or(false)
+        };
+        if !usable {
+            let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+        }
+    }
+
+    if writeln!(std::io::stdout(), "{line}").is_ok() && std::io::stdout().flush().is_ok() {
+        return;
+    }
+    // 挂上控制台后标准输出句柄仍可能是旧的无效值，退一步直接写控制台设备
+    #[cfg(windows)]
+    if let Ok(mut console) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+        let _ = writeln!(console, "{line}");
     }
 }
 

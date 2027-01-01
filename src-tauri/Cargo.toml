@@ -33,6 +33,8 @@ path = "src/bin/smx_batch.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# 把 tauri-build 生成的版本资源拆开重编（见 build.rs：两个 exe 的文件描述不一样）
+embed-resource = "3"
 
 [dependencies]
 tauri = { version = "2.13", features = ["tray-icon", "protocol-asset"] }
@@ -126,6 +128,8 @@ windows = { version = "0.62", features = [
   "Win32_System_Com",
   # 软链接子程序自提权：ShellExecuteExW(runas) 拉起提权实例，再等它收工
   "Win32_UI_Shell",
+  # 子程序 --version：从终端直接敲时挂上父控制台，不然 GUI 子系统输出会丢
+  "Win32_System_Console",
   # 资源管理器里定位文件：SHOpenFolderAndSelectItems / SHParseDisplayName 的 PIDL 类型
   "Win32_UI_Shell_Common",
   "Win32_System_Threading",

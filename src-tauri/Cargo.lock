@@ -3129,6 +3129,7 @@ dependencies = [
  "arboard",
  "base64 0.23.1",
  "bytes",
+ "embed-resource",
  "encoding_rs",
  "flate2",
  "http-body-util",
