@@ -126,6 +126,8 @@ windows = { version = "0.62", features = [
   "Win32_System_Com",
   # 软链接子程序自提权：ShellExecuteExW(runas) 拉起提权实例，再等它收工
   "Win32_UI_Shell",
+  # 资源管理器里定位文件：SHOpenFolderAndSelectItems / SHParseDisplayName 的 PIDL 类型
+  "Win32_UI_Shell_Common",
   "Win32_System_Threading",
   # 自绘窗口仍被 DWM 描 1px 边框：拿 DwmSetWindowAttribute 把它关掉
   "Win32_Graphics_Dwm",

@@ -178,6 +178,55 @@ pub(super) fn shell_open(target: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// 在资源管理器里打开 `folder` 并选中 `item`（Windows `SHOpenFolderAndSelectItems`）。
+///
+/// 不 spawn 进程：由已经在跑的资源管理器去开窗并选中，既没有 `explorer /select,...`
+/// 那条命令行，也不会撞上本机 `explorer <参数>` 直接「拒绝访问」的问题。
+#[cfg(windows)]
+fn select_in_folder(folder: &Path, item: &Path) -> AppResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{ILFree, SHOpenFolderAndSelectItems, SHParseDisplayName};
+
+    // SHParseDisplayName 依赖 COM。命令跑在线程池线程上，不能假设这条线程已经初始化过；
+    // 别的代码先初始化过会返回 RPC_E_CHANGED_MODE，不算错，也不用反初始化。
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let owned = hr.is_ok();
+
+    let parse = |p: &Path| -> Option<*mut ITEMIDLIST> {
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        let ok = unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None) }.is_ok();
+        (ok && !pidl.is_null()).then_some(pidl)
+    };
+
+    let folder_pidl = parse(folder);
+    let item_pidl = parse(item);
+    let mut out = Err(AppError::InvalidPath(item.to_string_lossy().to_string()));
+    if let (Some(fp), Some(ip)) = (folder_pidl, item_pidl) {
+        let list = [ip as *const ITEMIDLIST];
+        out = match unsafe { SHOpenFolderAndSelectItems(fp, Some(&list), 0) } {
+            Ok(()) => Ok(()),
+            Err(e) => Err(AppError::other(format!("资源管理器定位失败：{e}"))),
+        };
+    }
+    if let Some(p) = item_pidl {
+        unsafe { ILFree(Some(p)) };
+    }
+    if let Some(p) = folder_pidl {
+        unsafe { ILFree(Some(p)) };
+    }
+    if owned {
+        unsafe { CoUninitialize() };
+    }
+    out
+}
+
 /// 用系统默认浏览器打开链接（工坊页面等）。只允许 http/https。
 #[tauri::command]
 pub fn url_open(url: String) -> AppResult<()> {
@@ -391,20 +440,21 @@ pub(super) fn open_command(target: &str) -> AppResult<()> {
 pub(super) fn open_in_file_manager(path: &Path) -> AppResult<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let mut cmd = std::process::Command::new("explorer");
+        // 不要 spawn `explorer <路径>` / `explorer /select,...`：本机实测 CreateProcess
+        // 直接返回「拒绝访问 (os error 5)」，点「打开」就弹文件读写失败。
+        // 改走 Shell：目录用 ShellExecuteW("open")，文件用 SHOpenFolderAndSelectItems
+        // 让已经在跑的资源管理器打开所在目录并选中它——不新建进程，也没有命令行拼接。
         if path.is_dir() {
-            cmd.arg(path);
-        } else {
-            // explorer 只认 `/select,<带引号的路径>` 这一种写法。交给 Rust 拼参数的话，
-            // 含空格的路径会被整串包成 `"/select,C:\A B\c.txt"`，explorer 把这一坨当成
-            // 一个路径直接不认（点了没反应 / 打开「文档」），所以这里用 raw_arg 自己带引号。
-            cmd.raw_arg(format!("/select,\"{}\"", path.display()));
+            return shell_open(&path.to_string_lossy());
         }
-        cmd.creation_flags(CREATE_NO_WINDOW).spawn()?;
-        Ok(())
+        if let Some(parent) = path.parent() {
+            if select_in_folder(parent, path).is_ok() {
+                return Ok(());
+            }
+            // 定位失败（Shell 不认这条路径等）至少把所在目录打开
+            return shell_open(&parent.to_string_lossy());
+        }
+        Err(AppError::InvalidPath(path.to_string_lossy().to_string()))
     }
 
     #[cfg(target_os = "macos")]
