@@ -3,25 +3,25 @@
   "channels": {
     "stable": {
       "version": "1.0.0",
-      "pubDate": "2027-01-01T15:15:39Z",
+      "pubDate": "2027-01-01T15:46:48Z",
       "notes": "SafeRoom 1.0.0 正式版。单文件 SafeRoom.exe 可直接运行；如需软链接模式，另下载 SafeRoomLink.exe 放在同目录。",
       "platforms": {
         "windows-x86_64": {
           "url": "https://github.com/7rikka/SafeRoom/releases/download/v1.0.0/SafeRoom.exe",
-          "sha256": "e807caf36113a5bb352a2da6d871a1bd0ff17df0091b3d1443635b1da37816e1",
-          "size": 11282944
+          "sha256": "3144602a3ec0f20094ae7446dbad9fd747aadb7d43e008ee0645c7e9aeadd365",
+          "size": 11283456
         }
       }
     },
     "beta": {
       "version": "1.0.0",
-      "pubDate": "2027-01-01T15:15:39Z",
+      "pubDate": "2027-01-01T15:46:48Z",
       "notes": "测试版通道：目前没有单独的测试版构建，内容与 1.0.0 稳定版一致。",
       "platforms": {
         "windows-x86_64": {
           "url": "https://github.com/7rikka/SafeRoom/releases/download/v1.0.0/SafeRoom.exe",
-          "sha256": "e807caf36113a5bb352a2da6d871a1bd0ff17df0091b3d1443635b1da37816e1",
-          "size": 11282944
+          "sha256": "3144602a3ec0f20094ae7446dbad9fd747aadb7d43e008ee0645c7e9aeadd365",
+          "size": 11283456
         }
       }
     },
