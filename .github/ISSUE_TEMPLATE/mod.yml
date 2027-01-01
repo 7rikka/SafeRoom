@@ -1,0 +1,58 @@
+name: "MOD 兼容问题"
+description: "某个 MOD 装上没效果、被质检标红、或和别的 MOD 冲突"
+labels: ["mod"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前可以先在程序里对 MOD 跑一次「质检」和「冲突检测」，把结果一起贴上来。
+
+  - type: textarea
+    id: mods
+    attributes:
+      label: "⭐ 相关 MOD"
+      description: "工坊链接或物品 ID 都行，涉及多个 MOD 请全部列出"
+      placeholder: |
+        例如：
+        - https://steamcommunity.com/sharedfiles/filedetails/?id=1217954552
+        - 工坊 ID 2449823629
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: "⭐ 问题类型"
+      options:
+        - "装上后游戏里没效果 / 不显示"
+        - "质检标「无效」或大量警告"
+        - "和别的 MOD 冲突（覆盖、报错）"
+        - "游戏启动报错或崩溃"
+        - "其他"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-mode
+    attributes:
+      label: "安装方式"
+      options:
+        - "链接（符号链接，需要 SafeRoomLink）"
+        - "复制"
+        - "不确定"
+
+  - type: textarea
+    id: detail
+    attributes:
+      label: "⭐ 详细描述"
+      description: "游戏里什么现象、SafeRoom 里质检/冲突结果怎么说，原样贴出"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: "自查确认"
+      options:
+        - label: "游戏是从 SafeRoom 之外自己启动的（未先退出游戏就改过 addonlist）"
+        - label: "同一个 MOD 在不带任何其他 MOD 时也不正常"

@@ -1,0 +1,86 @@
+name: "问题求助 / Bug 反馈"
+description: "装不上、更新失败、MOD 不生效、程序崩溃等"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量把下面的信息填全，**带 ⭐ 的是必填项**——信息越全，问题越容易定位。
+        使用上的疑问也可以发到 [讨论区 → 问题求助](https://github.com/7rikka/SafeRoom/discussions/categories/%E9%97%AE%E9%A2%98%E6%B1%82%E5%8A%A9)。
+
+  - type: dropdown
+    id: program
+    attributes:
+      label: "⭐ 出问题的程序"
+      options:
+        - "SafeRoom 主程序"
+        - "SafeRoomLink（软链接子程序）"
+        - "两者都涉及"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "⭐ 版本号"
+      description: "主程序在 设置 → 关于 可见；SafeRoomLink 用 `SafeRoomLink.exe --version` 查看"
+      placeholder: "例如 1.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: "运行方式"
+      options:
+        - "单文件 exe（默认，配置在 %APPDATA%\\com.saferoom.app）"
+        - "便携模式（exe 旁有 portable 文件）"
+        - "不确定"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: "⭐ 发生了什么"
+      description: "做了什么操作、期望的结果、实际的结果。有报错请原样贴出（Toast 提示、日志等）"
+      placeholder: "例如：点「安装到游戏」后 MOD 没生效，游戏里列表是空的……"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "复现步骤"
+      description: "从打开程序开始，一步步怎么走到这一步的"
+      placeholder: |
+        1. 打开 SafeRoom
+        2. ……
+        3. ……
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "⭐ 问题范围"
+      options:
+        - "MOD 下载 / 工坊浏览"
+        - "MOD 安装 / 游戏库"
+        - "MOD 校验 / 质检 / 冲突检测"
+        - "自动更新"
+        - "设置 / 界面显示"
+        - "启动 / 闪退 / 白屏"
+        - "其他"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: "系统版本"
+      placeholder: "例如 Windows 11 24H2"
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: "截图 / 附加信息"
+      description: "有截图、配置片段（记得抹掉 token 之类敏感信息）、相关 MOD 链接就贴上来"
