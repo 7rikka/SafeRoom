@@ -1,6 +1,6 @@
 [package]
 name = "saferoom"
-version = "0.0.1"
+version = "1.0.0"
 description = "SafeRoom — 安全屋，L4D2 MOD 管理器"
 authors = ["SafeRoom"]
 license = "MIT"
