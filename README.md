@@ -33,14 +33,26 @@ Windows 桌面应用，Rust + Tauri 2 + Vue 3 编写，装 MOD 的活全在本�
 
 外加：把 `.vpk` 从资源管理器**拖进窗口**即可入库；浏览器装配套脚本后，创意工坊页面会出现「使用 SAFEROOM 下载」按钮。
 
+## 下载
+
+当前最新版本：**1.0.0**（2027-01-01 发布）
+
+| 程序 | 说明 | 下载 |
+| --- | --- | --- |
+| `SafeRoom.exe` | 主程序，单文件免安装 | [v1.0.0 / SafeRoom.exe](https://github.com/7rikka/SafeRoom/releases/download/v1.0.0/SafeRoom.exe) |
+| `SafeRoomLink.exe` | 软链接子程序，与 `SafeRoom.exe` 放同一目录（「链接」模式用） | [link-v1.0.0 / SafeRoomLink.exe](https://github.com/7rikka/SafeRoom/releases/download/link-v1.0.0/SafeRoomLink.exe) |
+
+- 发行版页面：[SafeRoom 1.0.0](https://github.com/7rikka/SafeRoom/releases/tag/v1.0.0) ｜ [SafeRoomLink 1.0.0](https://github.com/7rikka/SafeRoom/releases/tag/link-v1.0.0)
+- SHA-256：`SafeRoom.exe` `3144602a3ec0f20094ae7446dbad9fd747aadb7d43e008ee0645c7e9aeadd365`；`SafeRoomLink.exe` `a258e0b0981643e1a29e03c362251ec3352b12d42d43f934862c644a2fc0b94e`
+- 自动更新客户端读 [latest.json](latest.json)，版本记录以它为准。
+
 ## 安装
 
-**安装包**：`SafeRoom_<版本>_x64-setup.exe`，双击安装，按提示走完即可。
+- **单文件版**：`SafeRoom.exe` 放到任意可写目录，双击即可运行，免安装。配置与下载记录默认保存在 `%APPDATA%\com.saferoom.app`。
+- **便携版**：在 `SafeRoom.exe` 同目录新建一个名为 `portable` 的空文件，配置与下载记录改写到同目录的 `data\` 下，不碰 `%APPDATA%`。
+- **软链接模式**：把 `SafeRoomLink.exe` 和 `SafeRoom.exe` 放同一目录，「库 → 安装方式」选「链接」时由它建符号链接，MOD 不复制进游戏目录；没有它时只能用复制。
 
-**便携版**：把 `SafeRoom.exe` 解压到一个可写目录，在它旁边新建一个名为 `portable` 的空文件，
-程序就把配置和下载记录写在同目录的 `data\` 里，不碰 `%APPDATA%`。
-
-系统要求：Windows 10/11 64 位；WebView2 运行时（Win10 1803 之后一般自带，缺失时安装程序会提示）。
+系统要求：Windows 10/11 64 位；WebView2 运行时（Win10 1803 之后一般自带）。
 
 ## 从源码构建
 
